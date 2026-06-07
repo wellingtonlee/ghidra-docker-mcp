@@ -27,20 +27,21 @@ def main() -> None:
     )
     parser.add_argument(
         "--transport",
-        choices=["stdio", "sse"],
+        choices=["stdio", "sse", "streamable-http"],
         default="stdio",
-        help="Transport protocol: 'stdio' for local use, 'sse' for HTTP (default: stdio)",
+        help="Transport protocol: 'stdio' for local CLI use, 'sse' for HTTP with SSE, "
+             "'streamable-http' for Claude's /mcp POST endpoint (default: stdio)",
     )
     parser.add_argument(
         "--port",
         type=int,
         default=8080,
-        help="Port for SSE transport (default: 8080)",
+        help="Port for HTTP transports (default: 8080)",
     )
     parser.add_argument(
         "--host",
         default="localhost",
-        help="Host for SSE transport (default: localhost)",
+        help="Host for HTTP transports (default: localhost)",
     )
     args = parser.parse_args()
 

@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.server import Request
+from starlette.responses import JSONResponse
 
 from ghidra_mcp.ghidra_bridge import GhidraBridge
 
@@ -29,8 +31,8 @@ def create_server(
         project_name: Ghidra project name.
         mode: "full" registers all 32 tools + 5 resources;
               "code" registers only search + execute (saves tokens).
-        host: Host to bind when using SSE transport.
-        port: Port to bind when using SSE transport.
+        host: Host to bind for HTTP transports (SSE and streamable-http).
+        port: Port to bind for HTTP transports (SSE and streamable-http).
     """
     mcp = FastMCP(
         "ghidra-mcp",
@@ -38,7 +40,22 @@ def create_server(
         host=host,
         port=port,
     )
+
+    # Configure the /mcp endpoint path for streamable HTTP
+    mcp.settings.streamable_http_path = "/mcp"
+
     bridge = GhidraBridge(project_dir, project_name)
+
+    @mcp.custom_route("/health", methods=["GET"])
+    async def health_check(request: Request) -> JSONResponse:
+        """Health check endpoint used by Claude's /mcp connection check."""
+        bridge._ensure_started()
+        return JSONResponse({
+            "status": "ok",
+            "transport": mcp.settings.streamable_http_path,
+            "host": mcp.settings.host,
+            "port": mcp.settings.port,
+        })
 
     if mode == "code":
         _register_code_mode_tools(mcp, bridge)

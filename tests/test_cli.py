@@ -27,6 +27,14 @@ class TestCLITransportFlags:
         mock_server.run.assert_called_once_with(transport="sse")
 
     @patch("ghidra_mcp.__main__.create_server")
+    def test_transport_streamable_http(self, mock_create_server):
+        mock_server = MagicMock()
+        mock_create_server.return_value = mock_server
+        with patch("sys.argv", ["ghidra-mcp", "--transport", "streamable-http"]):
+            main()
+        mock_server.run.assert_called_once_with(transport="streamable-http")
+
+    @patch("ghidra_mcp.__main__.create_server")
     def test_port_passed_to_create_server(self, mock_create_server):
         mock_server = MagicMock()
         mock_create_server.return_value = mock_server
