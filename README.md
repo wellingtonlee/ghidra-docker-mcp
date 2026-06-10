@@ -100,6 +100,12 @@ ghidra-mcp --transport sse
 
 # SSE with custom host and port
 ghidra-mcp --transport sse --host 0.0.0.0 --port 3000
+
+# streamable-http (Claude's /mcp POST endpoint)
+ghidra-mcp --transport streamable-http
+
+# streamable-http with custom host and port
+ghidra-mcp --transport streamable-http --host 0.0.0.0 --port 3000
 ```
 
 See [Client Configuration](#client-configuration) for setup with Claude Desktop, Claude Code, OpenCode, and Continue.dev.
@@ -584,9 +590,9 @@ Pre-defined variables in script scope:
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--mode` | `full` | Server mode: `full`, `code`, or `script` |
-| `--transport` | `stdio` | Transport protocol: `stdio` or `sse` |
-| `--host` | `localhost` | Host to bind for SSE transport |
-| `--port` | `8080` | Port to bind for SSE transport |
+| `--transport` | `stdio` | Transport protocol: `stdio`, `sse`, or `streamable-http` (for Claude's `/mcp` POST endpoint) |
+| `--host` | `localhost` | Host to bind for HTTP transports |
+| `--port` | `8080` | Port to bind for HTTP transports |
 | `--project-dir` | `./ghidra-projects` | Directory for Ghidra projects |
 | `--project-name` | `mcp_project` | Ghidra project name |
 
