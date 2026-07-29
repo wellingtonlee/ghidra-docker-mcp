@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "ghidra_docker_mcp",
+  "project_id": "9dcbd6ac-029e-45e6-8633-0a4fac2492f5"
+}
