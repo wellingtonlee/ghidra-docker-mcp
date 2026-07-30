@@ -1,11 +1,14 @@
 # Shared configuration for both the stdio and HTTP services.
+#
+# Note the project volume is NOT shared: a Ghidra project is single-writer, and
+# `docker compose --profile http up` starts both services, so a shared volume
+# would point two JVMs at one project. Each service declares its own `volumes:`
+# below — a merge key replaces the whole list rather than appending to it, so the
+# binaries mount is repeated in each.
 x-ghidra-mcp: &ghidra-mcp
   build: .
   # Uncomment to force x86_64 emulation on Apple Silicon (slower but avoids arm64 issues):
   # platform: linux/amd64
-  volumes:
-    - ./binaries:/home/ghidra/binaries:ro
-    - ghidra-projects:/home/ghidra/projects
   deploy:
     resources:
       limits:
@@ -19,6 +22,11 @@ services:
   ghidra-mcp:
     <<: *ghidra-mcp
     stdin_open: true
+    # Unchanged: this is where existing analysis state lives. Do not rename or
+    # repoint this volume — it would strand every existing user's projects.
+    volumes:
+      - ./binaries:/home/ghidra/binaries:ro
+      - ghidra-projects:/home/ghidra/projects
 
   # Opt-in HTTP transport: docker compose --profile http up ghidra-mcp-http
   # The server must bind 0.0.0.0 inside the container for the published port to
@@ -33,6 +41,13 @@ services:
     <<: *ghidra-mcp
     profiles:
       - http
+    # Its own project, two ways over: a separate volume, and a distinct project
+    # name inside it. Either alone would do; both means a future edit that shares
+    # a volume again still cannot collide. Consequence to expect: a binary
+    # imported over HTTP does not appear in the stdio service's project.
+    volumes:
+      - ./binaries:/home/ghidra/binaries:ro
+      - ghidra-projects-http:/home/ghidra/projects
     environment:
       - GHIDRA_ANALYSIS_TIMEOUT_SECONDS=300
       - GHIDRA_MAX_HEAP=2g
@@ -58,8 +73,13 @@ services:
       - 127.0.0.1:8080
       - --allowed-host
       - localhost:8080
+      # Wins over the --project-name the entrypoint hardcodes: argparse takes the
+      # last occurrence, and the entrypoint forwards "$@" after its own defaults.
+      - --project-name
+      - mcp_project_http
 
 volumes:
   ghidra-projects:
+  ghidra-projects-http:
 
 # MCP client configuration: see README.md § Client Configuration

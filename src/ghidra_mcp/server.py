@@ -9,7 +9,7 @@ import logging
 import secrets
 import tempfile
 from collections.abc import AsyncIterator, Callable, MutableMapping
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any
 from weakref import WeakKeyDictionary
@@ -208,19 +208,37 @@ def _write_upload(filename: str, data_base64: str) -> tuple[Path, Path]:
     safe_name = Path(filename).name
     if not safe_name or safe_name in (".", ".."):
         raise ValueError(f"Invalid filename: {filename!r}")
+    # Decoded before mkdtemp so invalid base64 fails with no directory to clean
+    # up. Keep it in this order.
     data = base64.b64decode(data_base64)
     tmp_dir = Path(tempfile.mkdtemp(prefix="ghidra_upload_"))
     tmp_path = tmp_dir / safe_name
-    tmp_path.write_bytes(data)
+    try:
+        tmp_path.write_bytes(data)
+    except BaseException:
+        # The write can fail on a name the OS rejects (an embedded null byte) or
+        # a full disk, and the directory already exists by then. Without this a
+        # client could replay one rejected upload to accumulate temp dirs.
+        # Re-raised, never swallowed: the caller must still see the tool error.
+        _cleanup_upload(tmp_dir, tmp_path)
+        raise
     return tmp_dir, tmp_path
 
 
 def _cleanup_upload(tmp_dir: Path, tmp_path: Path) -> None:
-    try:
+    """Remove an upload's file and its private directory, best effort.
+
+    The two removals are suppressed separately, because failing to remove the
+    file must not stop the directory from going: a filename the OS rejects
+    (an embedded null byte raises ValueError, not OSError) makes `unlink`
+    raise before `rmdir` is ever reached, which is precisely how a failed
+    upload used to leak its directory. On Windows the JVM may still hold the
+    file, in which case the rmdir fails and the temp dir is left to the OS.
+    """
+    with suppress(OSError, ValueError):
         tmp_path.unlink(missing_ok=True)
+    with suppress(OSError, ValueError):
         tmp_dir.rmdir()
-    except OSError:
-        pass  # Windows may lock the file briefly after JVM reads it
 
 
 async def _import_with_progress(

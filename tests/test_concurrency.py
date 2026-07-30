@@ -135,8 +135,39 @@ class TestLockWiring:
             f"unexpected unguarded public bridge methods: {unguarded ^ {'execute_script'}}"
         )
 
-    def test_close_is_guarded(self) -> None:
-        assert hasattr(GhidraBridge.close, "__wrapped__")
+    def test_close_holds_the_lock_while_tearing_down(self) -> None:
+        """close() must hold the lock for the whole teardown.
+
+        It disposes the decompilers and emulators that other calls are actively
+        using, so a concurrent call landing mid-teardown would touch freed Ghidra
+        objects. `close()` hanging was also one symptom of the execute_script
+        deadlock, which is why this is asserted on `close` specifically.
+
+        The previous assertion here was `hasattr(GhidraBridge.close,
+        "__wrapped__")`. That only proved *something* had wrapped it with
+        functools.wraps: wrapping close in a non-locking `@functools.wraps`
+        decorator left it green, so it never tested the lock at all.
+        """
+        bridge = _make_bridge()
+        held: list[bool] = []
+
+        def spy() -> None:
+            # A different thread must not be able to take the lock right now.
+            acquired = bridge._lock.acquire(blocking=False)
+            if acquired:
+                bridge._lock.release()
+            held.append(not acquired)
+
+        # close() calls dispose() on every cached decompiler — hook that to probe
+        # the lock from another thread from inside the call.
+        decompiler = MagicMock()
+        decompiler.dispose.side_effect = lambda: _run_threads(1, spy)
+        bridge._decompilers["a.exe"] = decompiler
+
+        # Via _run_threads so JOIN_TIMEOUT applies rather than hanging the suite.
+        assert _run_threads(1, bridge.close) == []
+        assert decompiler.dispose.called, "close() did not reach the decompiler probe"
+        assert held == [True], "close() ran without holding the lock"
 
     def test_wrapping_preserves_names_and_signatures(self) -> None:
         assert GhidraBridge.list_functions.__name__ == "list_functions"

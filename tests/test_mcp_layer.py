@@ -186,11 +186,23 @@ class TestToolAnnotations:
 
 class TestCallTool:
     async def test_list_functions_round_trip(self, full_client):
+        """Pagination arguments must reach the bridge, not just be accepted.
+
+        `total == 3` alone proved nothing: the bridge computes `total` before
+        slicing, so it stays 3 whether or not offset/limit were forwarded. A tool
+        body that dropped both still passed. The page contents are what pin it.
+        """
         client, bridge = full_client
         bridge.import_binary("/tmp/test.elf")
-        result = await client.call_tool("list_functions", {"binary_name": "test.elf"})
+        result = await client.call_tool(
+            "list_functions", {"binary_name": "test.elf", "offset": 1, "limit": 1}
+        )
         assert result.is_error is False
-        assert result.structured_content["total"] == 3
+        page = result.structured_content
+        assert (page["offset"], page["limit"], page["total"]) == (1, 1, 3)
+        # Second of the three fixture functions: proves the offset was applied,
+        # and the single entry proves the limit was.
+        assert [f["name"] for f in page["functions"]] == ["_start"]
 
     async def test_filter_param_is_renamed_for_the_bridge(self, full_client):
         """The tool exposes `filter`; the bridge takes `filter_name`.
@@ -215,10 +227,18 @@ class TestCallTool:
         }
 
     async def test_list_binaries_returns_list(self, full_client):
+        """The tool must return the bridge's binaries, not merely succeed.
+
+        `is_error is False` alone let a tool body returning a hardcoded `[]` pass,
+        which is the one failure this test's name promises to catch. A bare list
+        return is wrapped by the SDK as {"result": [...]}.
+        """
         client, bridge = full_client
         bridge.import_binary("/tmp/test.elf")
+        bridge.import_binary("/tmp/other.dll")
         result = await client.call_tool("list_binaries", {})
         assert result.is_error is False
+        assert result.structured_content == {"result": ["test.elf", "other.dll"]}
 
     async def test_import_binary_reports_progress(self, full_client):
         """import_binary is async + Context-injected so long analyses aren't silent."""
@@ -255,17 +275,46 @@ class TestCallTool:
         assert "validation error" in result.content[0].text.lower()
 
     async def test_code_mode_execute_dispatches(self, code_client):
+        """execute must return the dispatched tool's payload.
+
+        `is_error is False` alone let a body that dropped the result and returned
+        None pass. `execute` is typed `-> Any`, so the SDK produces no structured
+        content and the payload has to be read back out of the text block.
+        """
         client, bridge = code_client
         bridge.import_binary("/tmp/test.elf")
         result = await client.call_tool(
-            "execute", {"method": "list_functions", "params": {"binary_name": "test.elf"}}
+            "execute",
+            {
+                "method": "list_functions",
+                "params": {"binary_name": "test.elf", "offset": 1, "limit": 1},
+            },
         )
         assert result.is_error is False
+        # Checked before indexing: a body that returned None yields no content
+        # block at all, and a bare IndexError here would be a poor diagnostic.
+        assert result.content, "execute returned no content block"
+        payload = json.loads(result.content[0].text)
+        # Same pagination round trip as the full-mode tool, proving execute
+        # forwards params rather than just naming a method.
+        assert (payload["offset"], payload["limit"], payload["total"]) == (1, 1, 3)
+        assert [f["name"] for f in payload["functions"]] == ["_start"]
 
     async def test_code_mode_search_finds_tools(self, code_client):
+        """search must return catalogue entries, not merely succeed.
+
+        `is_error is False` alone let a body returning `[]` pass — an empty
+        catalogue is precisely the regression that would make code mode useless.
+        """
         client, _ = code_client
         result = await client.call_tool("search", {"query": "decompile"})
         assert result.is_error is False
+        entries = result.structured_content["result"]
+        assert "decompile_function" in [e["tool"] for e in entries]
+        # Every entry carries what the model needs to then call `execute`.
+        for entry in entries:
+            assert entry["description"], f"{entry['tool']} has no description"
+            assert set(entry) == {"tool", "description", "parameters"}
 
 
 class TestCodeModeCatalogMatchesFullMode:

@@ -50,7 +50,7 @@ The MCP endpoint is then `http://127.0.0.1:8080/mcp`.
 Without `--profile http` nothing changes: `docker compose up` and
 `docker compose run --rm -i ghidra-mcp` keep using stdio with no published ports.
 
-Two things about this setup are deliberate:
+A few things about this setup are deliberate:
 
 - **The container binds `0.0.0.0`.** A published port can only reach a process listening on
   the container's external interface, so `ghidra-mcp-http` runs with
@@ -73,13 +73,24 @@ Two things about this setup are deliberate:
   off the checks the SDK enables automatically for a loopback bind, so the service passes
   `--allowed-host 127.0.0.1:8080 --allowed-host localhost:8080`. If you reach the container
   under a different name, add a matching entry — an unlisted `Host` gets `421`.
+- **The two services keep separate Ghidra projects.** A Ghidra project is single-writer, and
+  `docker compose --profile http up` starts the stdio service too, so sharing one project
+  would put two JVMs on the same project files and invite lock contention or corruption. The
+  HTTP service therefore gets its own `ghidra-projects-http` volume and its own
+  `--project-name mcp_project_http`. **Expect this consequence:** a binary imported over HTTP
+  does not appear in `list_binaries` on the stdio service, and vice versa — they are two
+  independent projects, not two views of one. The default stdio service still uses the
+  original `ghidra-projects` volume, so existing analysis state is where it always was.
 
 Mode flags still work; append them to the service command in `docker-compose.yml`, or override
-it on the command line:
+it on the command line. An override replaces the whole command, so repeat the flags you still
+want — dropping `--allowed-host` silently turns Host/Origin validation back off:
 
 ```bash
 docker compose --profile http run --rm --service-ports ghidra-mcp-http \
-  --transport streamable-http --host 0.0.0.0 --port 8080 --allow-remote --mode code
+  --transport streamable-http --host 0.0.0.0 --port 8080 --allow-remote \
+  --allowed-host 127.0.0.1:8080 --allowed-host localhost:8080 \
+  --project-name mcp_project_http --mode code
 ```
 
 #### Apple Silicon
@@ -676,10 +687,11 @@ Pre-defined variables in script scope:
 
 ## Docker Volumes
 
-| Path | Purpose |
-|------|---------|
-| `/home/ghidra/binaries` | Input binaries (mounted read-only) |
-| `/home/ghidra/projects` | Persistent Ghidra project data |
+| Path | Volume | Purpose |
+|------|--------|---------|
+| `/home/ghidra/binaries` | `./binaries` bind mount | Input binaries (mounted read-only) |
+| `/home/ghidra/projects` | `ghidra-projects` (stdio service) | Persistent Ghidra project data |
+| `/home/ghidra/projects` | `ghidra-projects-http` (HTTP service) | Same path, separate volume — see [HTTP transport](#http-transport-opt-in) for why the two services do not share a project |
 
 ## Development
 
