@@ -23,7 +23,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, Field
 
-from ghidra_mcp.ghidra_bridge import GhidraBridge
+from ghidra_mcp.ghidra_bridge import _MAX_SEARCH_RESULTS, GhidraBridge
 
 # Imported at runtime, NOT under TYPE_CHECKING: this module uses
 # `from __future__ import annotations`, so the SDK resolves each tool's return
@@ -715,7 +715,15 @@ def _register_full_mode_tools(mcp: MCPServer[None], bridge: GhidraBridge) -> Non
             Field(description="Hex byte pattern, use '??' for wildcards (e.g., \"4D5A??00\")."),
         ],
         max_results: Annotated[
-            int, Field(description="Maximum number of matches to return.")
+            int,
+            # Interpolated from the bridge's constant so the advertised ceiling
+            # cannot drift from the enforced one. Stated in prose rather than as
+            # `le=`: the bridge clamps and logs rather than rejecting, matching
+            # `get_memory_bytes` (max: 4096) and `get_call_graph` (max: 10).
+            Field(
+                description="Maximum number of matches to return "
+                f"(clamped to {_MAX_SEARCH_RESULTS})."
+            ),
         ] = 50,
     ) -> list[dict[str, Any]]:
         """Search for a byte pattern in binary memory."""
