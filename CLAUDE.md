@@ -63,7 +63,21 @@ docker compose run --rm -i ghidra-mcp
   `cache=None` to `Client` — v2 caches list results by default, which hides changes
 - Client-supplied filenames are basename-only via `_write_upload` — joining an
   attacker-controlled name onto a temp dir was an arbitrary file write (`pathlib` join with an
-  absolute path discards the prefix). Don't reintroduce a direct `tmp_dir / filename`
+  absolute path discards the prefix). Don't reintroduce a direct `tmp_dir / filename`.
+  `_cleanup_upload` suppresses its two removals **separately** and catches `ValueError` as
+  well as `OSError`: `unlink` on a null-byte name raises `ValueError`, and sharing one `try`
+  meant a failed unlink skipped the `rmdir` — that was the actual leak
+- Client regexes go through `_compile_search_pattern`, which refuses catastrophic shapes by
+  walking `re._parser`'s tree. A deadline cannot help: `re` yields the GIL but only signal
+  handlers interrupt a match, and CPython runs those on the main thread while tool handlers
+  run on worker threads. When loosening the guard, remember quadratic cost is superlinear in
+  ONE string — `_MAX_TOTAL_SCAN_BYTES` does not bound it, which is why `_MAX_SUBJECT_LENGTH`
+  and `_SCAN_DEADLINE_SECONDS` exist
+- Output shapes in `schemas.py` are **total** TypedDicts, never `total=False`: partial shapes
+  make the SDK emit explicit nulls that the client validator rejects with a `RuntimeError`
+  which tears down the session, where a total shape gives an ordinary `is_error`. A key the
+  bridge returns but the shape omits is dropped from `structured_content` while surviving the
+  text block — so a *stale* shape narrows output silently, unlike a wrong one
 - Logs go to **stderr** only (`--log-level`, default WARNING). stdout carries the stdio
   JSON-RPC stream. Do NOT migrate to `ctx.info()`: the spec deprecated MCP logging
 - Prompts must only reference tools that exist; `test_prompts_only_reference_registered_tools`

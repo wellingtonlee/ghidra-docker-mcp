@@ -359,7 +359,7 @@ Full and Code modes provide identical analytical capabilities — Code Mode rout
 | `rename_variable` | Rename a variable (parameter or local) within a function |
 | `rename_label` | Rename a symbol/label in the program |
 | `list_strings` | List defined strings |
-| `search_strings` | Search strings by substring or regex |
+| `search_strings` | Search strings by substring or regex (see [Regex safety](#regex-safety)) |
 | `list_imports` | List imported symbols |
 | `list_exports` | List exported symbols |
 | `get_xrefs` | Get cross-references to/from an address |
@@ -769,6 +769,31 @@ Clients then send `Authorization: Bearer <token>`; anything else gets `401`.
 - Ignored by stdio, which is a pipe from the local parent process with no network attacker.
 - `--allow-remote` is still required for a non-loopback bind. A token makes remote use
   defensible; it does not make the opt-in unnecessary.
+### Regex safety
+
+`search_strings(regex=True)` and `search_instructions` take a pattern from the client and run
+it against text from a binary the client may also have uploaded, so it controls both sides of
+the match. Python's `re` backtracks, and an in-flight match **cannot be interrupted** — a
+signal handler is the only thing that stops one, and CPython runs those on the main thread
+while tool handlers run on worker threads. So a pathological pattern is refused up front
+rather than time-limited:
+
+```
+pattern was refused because it contains a quantifier applied to a group that
+itself contains an unbounded quantifier: '(\w+)+' becomes '\w+'.
+```
+
+Three shapes are rejected, all of which let one quantifier hand characters back to another —
+a quantifier over a group that itself repeats, an unbounded quantifier over an alternation,
+and two unbounded quantifiers that can match the same character with nothing that must
+consume input between them. Everyday patterns are unaffected, including anchored repeats like
+`(\w+\\)*\w+\.exe`, where each iteration must consume a separator the inner quantifier cannot
+match. Pass `regex=False` for a plain substring search.
+
+Two further limits keep a permitted pattern from being expensive on a pathologically long
+string: only the first 8192 characters of any one string are matched, and a scan stops after
+10 seconds. Both are logged when they trigger — results are never silently incomplete.
+
 ### DNS-rebinding protection
 
 The SDK enables Host and Origin validation automatically, but **only** for the exact hosts
