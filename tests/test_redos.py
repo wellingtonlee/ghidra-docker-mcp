@@ -28,6 +28,7 @@ import pytest
 import ghidra_mcp.ghidra_bridge as bridge_module
 from ghidra_mcp.ghidra_bridge import (
     _MAX_EMULATION_STEPS,
+    _MAX_MEMORY_READ_BYTES,
     _MAX_PATTERN_LENGTH,
     _MAX_SUBJECT_LENGTH,
     _MAX_TOTAL_SCAN_BYTES,
@@ -471,7 +472,12 @@ def stub_ghidra_task_module(monkeypatch):
 
 
 class TestEmulationStepClamp:
-    """emulate_function's max_steps runs a loop while holding the bridge lock."""
+    """Both emulator entry points bound a loop with a client-supplied count.
+
+    Each runs while holding the bridge lock, so an unclamped value stalls every
+    other tool call for its duration — the same amplification that turned the
+    search_strings ReDoS from one slow request into a wedged server.
+    """
 
     def test_ceiling_is_generous(self) -> None:
         """Well above any real emulation, so no legitimate call is truncated."""
@@ -502,3 +508,69 @@ class TestEmulationStepClamp:
             self._emulating_bridge(), "x", "main", max_steps=5000
         )
         assert result["max_steps"] == 5000
+
+    @staticmethod
+    def _stepping_bridge() -> tuple[MagicMock, MagicMock]:
+        """A bridge with a live session whose emulator never hits a breakpoint.
+
+        Nothing stops the loop early, so `steps_executed` and the number of
+        `emu.step` calls show exactly how many iterations the count allowed.
+        """
+        bridge = MagicMock()
+        emu = MagicMock()
+        emu.getEmulateExecutionState.return_value.toString.return_value = "RUNNING"
+        emu.readMemory.return_value = [0x41, 0x42]
+        bridge._emulators.get.return_value = emu
+        bridge._read_register_int.return_value = 0
+        return bridge, emu
+
+    def test_absurd_count_is_clamped(self, stub_ghidra_task_module, monkeypatch) -> None:
+        """The ceiling is lowered here only so the loop is observable.
+
+        At the real 10,000,000 the clamp is correct but far too slow to assert on;
+        test_ceiling_is_generous covers the production value.
+        """
+        monkeypatch.setattr(bridge_module, "_MAX_EMULATION_STEPS", 5)
+        bridge, emu = self._stepping_bridge()
+        result = GhidraBridge.emulate_step(bridge, "x", "main", count=10**15)
+        assert result["steps_executed"] == 5
+        assert emu.step.call_count == 5, "the clamp did not reach the loop"
+
+    def test_reasonable_count_is_left_alone(self, stub_ghidra_task_module) -> None:
+        bridge, emu = self._stepping_bridge()
+        result = GhidraBridge.emulate_step(bridge, "x", "main", count=3)
+        assert result["steps_executed"] == 3
+        assert emu.step.call_count == 3
+
+    def test_default_count_still_steps_once(self, stub_ghidra_task_module) -> None:
+        bridge, emu = self._stepping_bridge()
+        assert GhidraBridge.emulate_step(bridge, "x", "main")["steps_executed"] == 1
+        assert emu.step.call_count == 1
+
+    def test_read_memory_size_is_clamped(self, stub_ghidra_task_module) -> None:
+        """The other unclamped bound in this method: a per-region read size.
+
+        get_memory_bytes clamps its size; this path reached emu.readMemory
+        unclamped, so one request could size an arbitrary JVM read plus a Python
+        bytes() over everything it returned.
+        """
+        bridge, emu = self._stepping_bridge()
+        GhidraBridge.emulate_step(
+            bridge, "x", "main", read_memory=[{"address": "0x1000", "size": 10**9}]
+        )
+        assert emu.readMemory.call_args[0][1] == _MAX_MEMORY_READ_BYTES
+
+    def test_reasonable_read_memory_size_is_left_alone(self, stub_ghidra_task_module) -> None:
+        bridge, emu = self._stepping_bridge()
+        GhidraBridge.emulate_step(
+            bridge, "x", "main", read_memory=[{"address": "0x1000", "size": 32}]
+        )
+        assert emu.readMemory.call_args[0][1] == 32
+
+    def test_memory_read_ceiling_matches_get_memory_bytes(self) -> None:
+        """One constant for both paths, so they cannot drift apart."""
+        import inspect
+
+        source = inspect.getsource(GhidraBridge.get_memory_bytes.__wrapped__)
+        assert "min(size, _MAX_MEMORY_READ_BYTES)" in source
+        assert _MAX_MEMORY_READ_BYTES == 4096, "the documented get_memory_bytes limit"

@@ -11,7 +11,7 @@ import tempfile
 from collections.abc import AsyncIterator, Callable, MutableMapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 from weakref import WeakKeyDictionary
 
 import anyio
@@ -24,6 +24,22 @@ from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, Field
 
 from ghidra_mcp.ghidra_bridge import GhidraBridge
+
+# Imported at runtime, NOT under TYPE_CHECKING: this module uses
+# `from __future__ import annotations`, so the SDK resolves each tool's return
+# annotation with get_type_hints() against these module globals when it builds
+# the output schema. A name that is only visible to a type checker fails there.
+# For the same reason these shapes must stay at module level — a TypedDict
+# defined inside a _register_* closure is not resolvable from here.
+from ghidra_mcp.schemas import (
+    BinaryInfo,
+    DecompiledFunction,
+    EntropyReport,
+    FunctionList,
+    FunctionSummary,
+    SectionInfo,
+    SuspiciousApiReport,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -243,7 +259,7 @@ def _cleanup_upload(tmp_dir: Path, tmp_path: Path) -> None:
 
 async def _import_with_progress(
     bridge: GhidraBridge, file_path: str, analyze: bool, ctx: Context | None
-) -> dict[str, Any]:
+) -> BinaryInfo:
     """Import a binary off-thread, reporting progress around auto-analysis.
 
     Auto-analysis can run for minutes, so the phases are reported explicitly
@@ -266,7 +282,9 @@ async def _import_with_progress(
     if analyze:
         await report(1, "Auto-analysis complete")
     await report(total, "Import complete")
-    return result
+    # The bridge is annotated `dict[str, Any]`; import_binary returns exactly
+    # get_binary_info's dict, which is what BinaryInfo describes.
+    return cast("BinaryInfo", result)
 
 
 # ── Code mode (search + execute) ─────────────────────────────────
@@ -467,7 +485,7 @@ def _register_script_mode_tools(mcp: MCPServer[None], bridge: GhidraBridge) -> N
         file_path: Annotated[str, Field(description="Path to the binary file to import.")],
         ctx: Context,
         analyze: Analyze = True,
-    ) -> dict[str, Any]:
+    ) -> BinaryInfo:
         """Import a binary file into the Ghidra project for analysis."""
         return await _import_with_progress(bridge, file_path, analyze, ctx)
 
@@ -501,7 +519,7 @@ def _register_full_mode_tools(mcp: MCPServer[None], bridge: GhidraBridge) -> Non
         file_path: Annotated[str, Field(description="Path to the binary file to import.")],
         ctx: Context | None = None,
         analyze: Analyze = True,
-    ) -> dict[str, Any]:
+    ) -> BinaryInfo:
         """Import a binary file into the Ghidra project for analysis."""
         return await _import_with_progress(bridge, file_path, analyze, ctx)
 
@@ -511,7 +529,7 @@ def _register_full_mode_tools(mcp: MCPServer[None], bridge: GhidraBridge) -> Non
         data_base64: Annotated[str, Field(description="Base64-encoded binary content.")],
         ctx: Context | None = None,
         analyze: Analyze = True,
-    ) -> dict[str, Any]:
+    ) -> BinaryInfo:
         """Upload a binary via base64-encoded data."""
         tmp_dir, tmp_path = _write_upload(filename, data_base64)
         try:
@@ -542,14 +560,22 @@ def _register_full_mode_tools(mcp: MCPServer[None], bridge: GhidraBridge) -> Non
         filter: Annotated[
             str | None, Field(description="Substring to filter function names.")
         ] = None,
-    ) -> dict[str, Any]:
+    ) -> FunctionList:
         """List functions in a binary with pagination and optional name filter."""
-        return bridge.list_functions(binary_name, offset=offset, limit=limit, filter_name=filter)
+        # The bridge is annotated `dict[str, Any]`, hence the cast here and on
+        # the other typed returns. It is not a blind assertion: the SDK
+        # validates the dict against the declared shape on every call, so a
+        # bridge that stops matching surfaces as a tool error, which
+        # tests/test_schemas.py pins.
+        return cast(
+            "FunctionList",
+            bridge.list_functions(binary_name, offset=offset, limit=limit, filter_name=filter),
+        )
 
     @mcp.tool(title="Decompile Function", annotations=_READ_ONLY)
-    def decompile_function(binary_name: BinaryName, name_or_addr: NameOrAddr) -> dict[str, Any]:
+    def decompile_function(binary_name: BinaryName, name_or_addr: NameOrAddr) -> DecompiledFunction:
         """Decompile a function to C pseudocode."""
-        return bridge.decompile_function(binary_name, name_or_addr)
+        return cast("DecompiledFunction", bridge.decompile_function(binary_name, name_or_addr))
 
     @mcp.tool(title="Rename Function", annotations=_MUTATING)
     def rename_function(
@@ -660,30 +686,30 @@ def _register_full_mode_tools(mcp: MCPServer[None], bridge: GhidraBridge) -> Non
     # ── Malware analysis tools ─────────────────────────────────────
 
     @mcp.tool(title="Get Entropy", annotations=_READ_ONLY)
-    def get_entropy(binary_name: BinaryName) -> dict[str, Any]:
+    def get_entropy(binary_name: BinaryName) -> EntropyReport:
         """Calculate per-section Shannon entropy for packing detection.
 
         High entropy (>7.0) suggests packed or encrypted content.
         """
-        return bridge.get_entropy(binary_name)
+        return cast("EntropyReport", bridge.get_entropy(binary_name))
 
     @mcp.tool(title="Detect Suspicious APIs", annotations=_READ_ONLY)
-    def detect_suspicious_apis(binary_name: BinaryName) -> dict[str, Any]:
+    def detect_suspicious_apis(binary_name: BinaryName) -> SuspiciousApiReport:
         """Detect suspicious API imports categorized by behavior.
 
         Categories: process_injection, persistence, crypto, network,
         anti_debug, dynamic_loading, process_manipulation, file_system.
         """
-        return bridge.detect_suspicious_apis(binary_name)
+        return cast("SuspiciousApiReport", bridge.detect_suspicious_apis(binary_name))
 
     @mcp.tool(title="Get Sections", annotations=_READ_ONLY)
-    def get_sections(binary_name: BinaryName) -> list[dict[str, Any]]:
+    def get_sections(binary_name: BinaryName) -> list[SectionInfo]:
         """Get binary sections with permissions, entropy, and anomaly flags.
 
         Flags anomalies like W+X permissions, unusual section names,
         and high entropy (potential packing).
         """
-        return bridge.get_sections(binary_name)
+        return cast("list[SectionInfo]", bridge.get_sections(binary_name))
 
     # ── Advanced analysis tools ────────────────────────────────────
 
@@ -718,9 +744,9 @@ def _register_full_mode_tools(mcp: MCPServer[None], bridge: GhidraBridge) -> Non
     @mcp.tool(title="Get Function Summary", annotations=_READ_ONLY)
     def get_function_summary(
         binary_name: BinaryName, name_or_addr: NameOrAddr
-    ) -> dict[str, Any]:
+    ) -> FunctionSummary:
         """Get rich function metadata without decompilation: parameters, callees, callers, strings, complexity."""
-        return bridge.get_function_summary(binary_name, name_or_addr)
+        return cast("FunctionSummary", bridge.get_function_summary(binary_name, name_or_addr))
 
     @mcp.tool(title="Get Basic Blocks", annotations=_READ_ONLY)
     def get_basic_blocks(binary_name: BinaryName, name_or_addr: NameOrAddr) -> dict[str, Any]:
