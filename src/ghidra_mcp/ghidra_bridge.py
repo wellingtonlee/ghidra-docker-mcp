@@ -86,7 +86,7 @@ def _serialize_result(obj: Any, depth: int = 0, max_depth: int = 3) -> Any:
 
     # Java objects via JPype
     try:
-        import jpype  # type: ignore[import]
+        import jpype
         if jpype.isJVMStarted():
             obj_str = str(obj)
             # Java String
@@ -180,8 +180,8 @@ _MAX_MEMORY_READ_BYTES = 4096
 # silently disabling the check. If it ever does move, regex mode refuses to run
 # rather than running unguarded; substring search is unaffected.
 try:
-    from re import _constants as _re_constants
-    from re import _parser as _re_parser
+    from re import _constants as _re_constants  # type: ignore[attr-defined]
+    from re import _parser as _re_parser  # type: ignore[attr-defined]
 
     _REPEAT_OPS = {_re_constants.MAX_REPEAT, _re_constants.MIN_REPEAT}
     if hasattr(_re_constants, "POSSESSIVE_REPEAT"):
@@ -582,6 +582,10 @@ class GhidraBridge:
                 capture_output=True,
                 text=True,
                 timeout=15,
+                # check=False (the default, stated explicitly): the version is
+                # parsed out of stderr below and an unparseable result is
+                # reported there, so a non-zero exit needs no exception.
+                check=False,
             )
             version_output = result.stderr
             match = _re.search(r'"(\d+)(?:\.[\d.]*)*"', version_output)
@@ -685,7 +689,7 @@ class GhidraBridge:
 
         self._validate_environment()
         logger.info("Starting PyGhidra JVM...")
-        from pyghidra.launcher import HeadlessPyGhidraLauncher  # type: ignore[import]
+        from pyghidra.launcher import HeadlessPyGhidraLauncher
 
         install_dir = os.environ.get("GHIDRA_INSTALL_DIR")
         launcher = HeadlessPyGhidraLauncher(install_dir=install_dir)
@@ -694,7 +698,7 @@ class GhidraBridge:
         self._started = True
 
         try:
-            from ghidra.util import Platform  # type: ignore[import]
+            from ghidra.util import Platform
             logger.info("Platform: %s, JAVA_HOME: %s", Platform.CURRENT_PLATFORM, os.environ.get("JAVA_HOME", "<not set>"))
         except Exception:
             import platform as _platform
@@ -712,7 +716,7 @@ class GhidraBridge:
         """Initialize or re-initialize the Ghidra project."""
         self.project_dir.mkdir(parents=True, exist_ok=True)
 
-        from ghidra.base.project import GhidraProject  # type: ignore[import]
+        from ghidra.base.project import GhidraProject
 
         project_path = self.project_dir / self.project_name
         gpr_file = project_path.with_suffix(".gpr")
@@ -745,14 +749,14 @@ class GhidraBridge:
 
         binary_name = path.name
 
-        from java.io import File  # type: ignore[import]
+        from java.io import File
 
         program = self._project.importProgram(File(str(path)))
         if program is None:
             raise RuntimeError(f"Failed to import binary: {file_path}")
 
         if analyze:
-            from ghidra.program.util import GhidraProgramUtilities  # type: ignore[import]
+            from ghidra.program.util import GhidraProgramUtilities
 
             self._project.analyze(program)
             GhidraProgramUtilities.markProgramAnalyzed(program)
@@ -767,7 +771,7 @@ class GhidraBridge:
 
     def _init_decompiler(self, binary_name: str, program: Any) -> None:
         """Initialize a cached decompiler for a program."""
-        from ghidra.app.decompiler import DecompInterface, DecompileOptions  # type: ignore[import]
+        from ghidra.app.decompiler import DecompileOptions, DecompInterface
 
         decomp = DecompInterface()
         options = DecompileOptions()
@@ -781,7 +785,7 @@ class GhidraBridge:
             if "Could not find decompiler executable" in msg:
                 ghidra_dir = os.environ.get("GHIDRA_INSTALL_DIR", "<not set>")
                 try:
-                    from ghidra.util import Platform as GhidraPlatform  # type: ignore[import]
+                    from ghidra.util import Platform as GhidraPlatform
                     platform_dir = GhidraPlatform.CURRENT_PLATFORM.getDirectoryName()
                     decomp_bin = "decompile.exe" if platform_dir.startswith("win_") else "decompile"
                     expected = Path(ghidra_dir) / "Ghidra" / "Features" / "Decompiler" / "os" / platform_dir / decomp_bin
@@ -852,7 +856,7 @@ class GhidraBridge:
         if domain_file is not None:
             try:
                 if domain_file.isCheckedOut():
-                    from ghidra.util.task import ConsoleTaskMonitor  # type: ignore[import]
+                    from ghidra.util.task import ConsoleTaskMonitor
                     domain_file.undoCheckout(False, ConsoleTaskMonitor())
             except Exception:
                 logger.warning("Failed to undo checkout for '%s'", binary_name)
@@ -902,7 +906,7 @@ class GhidraBridge:
         program = self.get_program(binary_name)
         fm = program.getFunctionManager()
 
-        functions = []
+        functions: list[dict[str, Any]] = []
         total = 0
         idx = 0
 
@@ -944,7 +948,7 @@ class GhidraBridge:
             )
 
         decomp = self.get_decompiler(binary_name)
-        from ghidra.util.task import ConsoleTaskMonitor  # type: ignore[import]
+        from ghidra.util.task import ConsoleTaskMonitor
 
         result = decomp.decompileFunction(func, self._analysis_timeout, ConsoleTaskMonitor())
 
@@ -973,7 +977,7 @@ class GhidraBridge:
         if func is None:
             raise KeyError(f"Function '{old_name}' not found in '{binary_name}'.")
 
-        from ghidra.program.model.symbol import SourceType  # type: ignore[import]
+        from ghidra.program.model.symbol import SourceType
 
         tx_id = program.startTransaction("Rename function")
         try:
@@ -1009,7 +1013,7 @@ class GhidraBridge:
                 f"Variable '{old_name}' not found in function '{function_name}' of '{binary_name}'."
             )
 
-        from ghidra.program.model.symbol import SourceType  # type: ignore[import]
+        from ghidra.program.model.symbol import SourceType
 
         variable_type = "parameter" if target_var.isParameter() else "local"
         storage = str(target_var.getVariableStorage())
@@ -1054,7 +1058,7 @@ class GhidraBridge:
         if symbol is None:
             raise KeyError(f"Symbol/label '{old_name}' not found in '{binary_name}'.")
 
-        from ghidra.program.model.symbol import SourceType  # type: ignore[import]
+        from ghidra.program.model.symbol import SourceType
 
         old_sym_name = symbol.getName()
         address = str(symbol.getAddress())
@@ -1106,10 +1110,10 @@ class GhidraBridge:
     ) -> dict[str, Any]:
         """List defined strings in a binary."""
         program = self.get_program(binary_name)
-        from ghidra.program.model.data import AbstractStringDataType  # type: ignore[import]
+        from ghidra.program.model.data import AbstractStringDataType
 
         listing = program.getListing()
-        strings = []
+        strings: list[dict[str, Any]] = []
         total = 0
         idx = 0
 
@@ -1291,10 +1295,10 @@ class GhidraBridge:
         program = self.get_program(binary_name)
         memory = program.getMemory()
 
-        from ghidra.util.task import ConsoleTaskMonitor  # type: ignore[import]
+        from ghidra.util.task import ConsoleTaskMonitor
 
         start_addr = memory.getMinAddress()
-        results = []
+        results: list[dict[str, Any]] = []
 
         # Use simple iteration approach with findBytes
         addr = start_addr
@@ -1361,7 +1365,12 @@ class GhidraBridge:
             data = self._java_byte_array(size)
             try:
                 block.getBytes(block.getStart(), data)
-            except Exception:
+            except Exception:  # noqa: S112 - see below
+                # Deliberately silent and deliberately not logged: a block that
+                # cannot be read contributes no bytes to the entropy, and
+                # binaries can have many such blocks, so logging one line each
+                # would bury the rest of the output. Same reasoning as the
+                # project-wide S110 ignore in pyproject.toml.
                 continue
 
             py_data = bytes(v & 0xFF for v in data)
@@ -1388,12 +1397,12 @@ class GhidraBridge:
         }
 
     @staticmethod
-    def _java_byte_array(size_or_values):
+    def _java_byte_array(size_or_values: int | list[int]) -> Any:
         """Create a Java byte[] via JPype. Pass int for zeros, list for values.
 
         Automatically converts unsigned bytes (0-255) to Java signed range (-128 to 127).
         """
-        import jpype  # type: ignore[import]
+        import jpype
         if not isinstance(size_or_values, (list, tuple)):
             size_or_values = int(size_or_values)
             return jpype.JArray(jpype.JByte)(size_or_values)
@@ -1581,7 +1590,7 @@ class GhidraBridge:
             else None
         )
 
-        matches = []
+        matches: list[dict[str, Any]] = []
         total = 0
 
         for instr in listing.getInstructions(True):
@@ -1629,7 +1638,7 @@ class GhidraBridge:
                 f"Try using list_functions to find available functions."
             )
 
-        from ghidra.util.task import ConsoleTaskMonitor  # type: ignore[import]
+        from ghidra.util.task import ConsoleTaskMonitor
 
         monitor = ConsoleTaskMonitor()
 
@@ -1712,8 +1721,8 @@ class GhidraBridge:
                 f"Try using list_functions to find available functions."
             )
 
-        from ghidra.program.model.block import BasicBlockModel  # type: ignore[import]
-        from ghidra.util.task import ConsoleTaskMonitor  # type: ignore[import]
+        from ghidra.program.model.block import BasicBlockModel
+        from ghidra.util.task import ConsoleTaskMonitor
 
         monitor = ConsoleTaskMonitor()
         block_model = BasicBlockModel(program)
@@ -1729,7 +1738,7 @@ class GhidraBridge:
             end = block.getMaxAddress()
 
             # Instructions (capped at 50)
-            instructions = []
+            instructions: list[dict[str, Any]] = []
             for instr in listing.getInstructions(block, True):
                 if len(instructions) >= 50:
                     break
@@ -1792,7 +1801,7 @@ class GhidraBridge:
 
         from collections import deque
 
-        from ghidra.util.task import ConsoleTaskMonitor  # type: ignore[import]
+        from ghidra.util.task import ConsoleTaskMonitor
 
         monitor = ConsoleTaskMonitor()
         max_nodes = 500
@@ -1832,7 +1841,7 @@ class GhidraBridge:
                     nodes[neighbor_name] = current_depth + 1
                     queue.append((neighbor_func, current_depth + 1))
 
-        node_list = [
+        node_list: list[dict[str, Any]] = [
             {"name": name, "address": None, "depth": d}
             for name, d in nodes.items()
         ]
@@ -1867,7 +1876,7 @@ class GhidraBridge:
         session_key = f"{binary_name}:{func.getName()}"
         emu = self._emulators.get(session_key)
         if emu is None:
-            from ghidra.app.emulator import EmulatorHelper  # type: ignore[import]
+            from ghidra.app.emulator import EmulatorHelper
 
             emu = EmulatorHelper(program)
             self._emulators[session_key] = emu
@@ -1892,7 +1901,7 @@ class GhidraBridge:
         # likes. The ceiling is far above any realistic emulation.
         max_steps = min(max_steps, _MAX_EMULATION_STEPS)
         self._ensure_started()
-        from ghidra.util.task import ConsoleTaskMonitor  # type: ignore[import]
+        from ghidra.util.task import ConsoleTaskMonitor
 
         emu, func, session_key = self._get_or_create_emulator(binary_name, name_or_addr)
         monitor = ConsoleTaskMonitor()
@@ -1926,7 +1935,9 @@ class GhidraBridge:
                     "already had, so treat the result with suspicion."
                 )
                 logger.warning("emulate_function: %s", arg_warning)
-            for param, val in zip(params, args):
+            # strict=False is the default; stated explicitly because the
+            # truncation above is intended and reported, not an oversight.
+            for param, val in zip(params, args, strict=False):
                 storage = param.getVariableStorage()
                 if storage.isRegisterStorage():
                     emu.writeRegister(storage.getRegister(), val)
@@ -2014,7 +2025,7 @@ class GhidraBridge:
         # knob with no distinct meaning.
         count = min(count, _MAX_EMULATION_STEPS)
         self._ensure_started()
-        from ghidra.util.task import ConsoleTaskMonitor  # type: ignore[import]
+        from ghidra.util.task import ConsoleTaskMonitor
 
         program = self.get_program(binary_name)
         func = self._resolve_function(program, name_or_addr)
@@ -2109,7 +2120,7 @@ class GhidraBridge:
             context["program"] = program
             context["currentProgram"] = program
 
-        from ghidra.util.task import ConsoleTaskMonitor  # type: ignore[import]
+        from ghidra.util.task import ConsoleTaskMonitor
         context["monitor"] = ConsoleTaskMonitor()
 
         wrapped = "def __script__():\n" + textwrap.indent(code, "    ") + "\n__result__ = __script__()"
@@ -2150,14 +2161,14 @@ class GhidraBridge:
             except Exception:
                 logger.warning("Failed to disconnect existing server connection")
 
-        from ghidra.framework.client import ClientUtil  # type: ignore[import]
+        from ghidra.framework.client import ClientUtil
 
         if password is not None:
-            from ghidra.framework.client import PasswordClientAuthenticator  # type: ignore[import]
+            from ghidra.framework.client import PasswordClientAuthenticator
             auth = PasswordClientAuthenticator(username, password)
             ClientUtil.setClientAuthenticator(auth)
         else:
-            from ghidra.framework.client import HeadlessClientAuthenticator  # type: ignore[import]
+            from ghidra.framework.client import HeadlessClientAuthenticator
             HeadlessClientAuthenticator.installHeadlessClientAuthenticator(
                 username, None, False
             )
@@ -2196,7 +2207,7 @@ class GhidraBridge:
             domain_file = self._server_files[name]
             try:
                 if domain_file.isCheckedOut():
-                    from ghidra.util.task import ConsoleTaskMonitor  # type: ignore[import]
+                    from ghidra.util.task import ConsoleTaskMonitor
                     domain_file.undoCheckout(False, ConsoleTaskMonitor())
             except Exception:
                 logger.warning("Failed to undo checkout for '%s' during disconnect", name)
@@ -2276,13 +2287,13 @@ class GhidraBridge:
         self._ensure_started()
         self._ensure_server_connected()
 
-        from ghidra.util.task import ConsoleTaskMonitor  # type: ignore[import]
+        from ghidra.util.task import ConsoleTaskMonitor
         monitor = ConsoleTaskMonitor()
 
         # Create/open a shared local project linked to this repo
         if self._server_project is None:
-            from ghidra.framework.model import ProjectLocator  # type: ignore[import]
-            from ghidra.framework.project import DefaultProjectManager  # type: ignore[import]
+            from ghidra.framework.model import ProjectLocator
+            from ghidra.framework.project import DefaultProjectManager
 
             cache_dir = self.project_dir / "_server_cache"
             cache_dir.mkdir(parents=True, exist_ok=True)
@@ -2357,7 +2368,7 @@ class GhidraBridge:
                 f"Open it with checkout=True to enable checkin."
             )
 
-        from ghidra.util.task import ConsoleTaskMonitor  # type: ignore[import]
+        from ghidra.util.task import ConsoleTaskMonitor
         monitor = ConsoleTaskMonitor()
 
         # Save current program state

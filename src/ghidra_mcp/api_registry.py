@@ -96,13 +96,13 @@ def _reflect_class(fqcn: str) -> dict[str, Any]:
     if fqcn in _reflection_cache:
         return _reflection_cache[fqcn]
 
-    import jpype  # type: ignore[import]
+    import jpype
 
     cls = jpype.JClass(fqcn)
     java_cls = cls.class_
     Modifier = jpype.JClass("java.lang.reflect.Modifier")
 
-    methods = []
+    methods: list[dict[str, Any]] = []
     for m in java_cls.getMethods():
         name = str(m.getName())
         if name in _OBJECT_METHODS:

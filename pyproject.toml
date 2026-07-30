@@ -25,6 +25,11 @@ dev = [
     # anyio's pytest plugin, not pytest-asyncio: it runs async fixture setup and
     # teardown in the same task, which the SDK's in-memory Client requires.
     "anyio>=4.9",
+    # Pinned to a minor floor, not exact: ruff's default rule set grows between
+    # releases (0.16 enables far more than E4/E7/E9/F did), so a much newer ruff
+    # can report violations this config was not measured against.
+    "ruff>=0.16,<0.17",
+    "mypy>=1.15",
 ]
 
 [project.scripts]
@@ -32,3 +37,83 @@ ghidra-mcp = "ghidra_mcp.__main__:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# ── Lint ─────────────────────────────────────────────────────────
+# Both tools were adopted against a measured violation inventory rather than
+# aspirationally; every `ignore` below is a rule that fires repeatedly on
+# deliberate code, not one that was merely inconvenient to fix.
+
+[tool.ruff]
+target-version = "py311"
+# Documentation only: E501 is not in ruff's default rule set and is not enabled
+# here. Enabling it would flag 38 lines that are readable as they are.
+line-length = 100
+# So isort recognises the package as first-party and does not reorder its
+# imports into the third-party block.
+src = [".", "src"]
+
+[tool.ruff.lint]
+# ruff 0.16's default set is already broad — F, E4/E7/E9, I, B, S, SIM, BLE,
+# RUF, PL, PYI, ASYNC — so this adds only what measurement showed was worth it.
+# B905 (zip without strict=) is here because it found a real defect: emulate_function
+# silently truncated its arguments while reporting all of them as used.
+extend-select = ["B905"]
+ignore = [
+    # Every Java call through JPype can raise anything, so `except Exception` is
+    # the working idiom in the bridge (35 occurrences). Note this is not the
+    # KeyboardInterrupt-swallowing pattern: there are no bare `except:` here
+    # (E722 is clean) and `except Exception` does not catch BaseException.
+    "BLE001",
+    # try/except/pass in best-effort teardown: disposing decompilers and
+    # emulators must not fail a close() (13 occurrences).
+    "S110",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["ghidra_mcp", "tests"]
+
+[tool.ruff.lint.per-file-ignores]
+# These are properties of test code, not defects to fix. Each was measured:
+# ignoring them avoids ~190 edits that would make the tests worse, not better.
+"tests/**" = [
+    # `server, bridge = fixture` where a test needs only one half — 172 hits,
+    # and the only fixes ruff offers are unsafe renames.
+    "RUF059",
+    # Nested `with patch(...)` blocks read better than one combined statement
+    # when each line is a separate piece of setup.
+    "SIM117",
+    # Mutable class attributes are test data, not shared state.
+    "RUF012",
+    # A test double's __enter__ deliberately returns something other than self.
+    "PYI034",
+    # `list(subpattern)[0]` in the regex-guard tests is clearer than
+    # `next(iter(...))` when asserting the shape of a three-element parse tree,
+    # and the "allocation" is three elements.
+    "RUF015",
+]
+
+[tool.mypy]
+python_version = "3.11"
+# src only. The tests are mock-and-patch heavy: annotating them would cost far
+# more than it catches, and MockGhidraBridge's duck typing is the point.
+files = ["src"]
+disallow_untyped_defs = true
+warn_redundant_casts = true
+# Deliberate: this is what keeps `# type: ignore` comments honest. It is also
+# what let 33 stale `# type: ignore[import]` comments be deleted when the
+# overrides below made them unnecessary.
+warn_unused_ignores = true
+
+# The Ghidra Java API only exists inside a running JVM, so it can never be
+# resolved statically — these imports are deferred to runtime for that reason.
+[[tool.mypy.overrides]]
+module = ["ghidra.*", "java.*", "jpype.*"]
+ignore_missing_imports = true
+
+# pyghidra ships annotations, but they are wrong (`install_dir: Path = None` —
+# implicit Optional) and partial (untyped `add_vmargs`/`start`). Skipping them
+# is more honest than scattering per-call ignores for a mismatch upstream.
+[[tool.mypy.overrides]]
+module = ["pyghidra.*"]
+follow_imports = "skip"
+follow_untyped_imports = true

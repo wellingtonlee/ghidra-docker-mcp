@@ -1,6 +1,6 @@
 """Unit tests for GhidraBridge helper methods (no JVM needed)."""
 
-from ghidra_mcp.ghidra_bridge import GhidraBridge, SUSPICIOUS_API_CATEGORIES
+from ghidra_mcp.ghidra_bridge import SUSPICIOUS_API_CATEGORIES, GhidraBridge
 
 
 class TestShannonEntropy:

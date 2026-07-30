@@ -62,7 +62,7 @@ def _run_threads(count: int, target) -> list[BaseException]:
     def runner() -> None:
         try:
             target()
-        except BaseException as exc:  # noqa: BLE001 - reported, not swallowed
+        except BaseException as exc:  # reported to the caller, not swallowed
             with errors_lock:
                 errors.append(exc)
 
