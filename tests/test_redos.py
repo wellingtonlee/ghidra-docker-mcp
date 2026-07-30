@@ -25,9 +25,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import ghidra_mcp.ghidra_bridge as bridge_module
 from ghidra_mcp.ghidra_bridge import (
     _MAX_EMULATION_STEPS,
     _MAX_PATTERN_LENGTH,
+    _MAX_SUBJECT_LENGTH,
     _MAX_TOTAL_SCAN_BYTES,
     _REGEX_ANALYZER_AVAILABLE,
     GhidraBridge,
@@ -340,6 +342,50 @@ class TestSearchStrings:
         # The first string alone exceeds the budget, so the scan stops there.
         assert results == []
         assert "incomplete" in caplog.text
+
+    def test_one_very_long_string_is_capped(self, caplog) -> None:
+        """The bound the anchored-repeat exemption made necessary.
+
+        An allowed pattern can be quadratic in a single string's length, and
+        nothing can interrupt `re` mid-match, so the aggregate byte cap cannot
+        contain it: a 1 MB string extrapolates to ~2.7 hours. Only a cap on the
+        subject handed to the engine does.
+        """
+        source = _StringSource(["a" * (_MAX_SUBJECT_LENGTH * 4)])
+        started = time.perf_counter()
+        GhidraBridge.search_strings(
+            source, "x", r"([A-Z]:\\)?(\w+\\)*\w+\.exe", regex=True
+        )
+        # Quadratic cost means 4x the cap would be ~16x the work; the cap keeps
+        # this well under a second even on a slow box.
+        assert time.perf_counter() - started < 5.0
+        assert "first" in caplog.text and "characters" in caplog.text
+
+    def test_a_match_beyond_the_cap_is_reported_as_unexamined(self, caplog) -> None:
+        """Truncation loses matches, so it must not do so silently."""
+        source = _StringSource(["b" * (_MAX_SUBJECT_LENGTH + 10) + "http://late.example"])
+        results = GhidraBridge.search_strings(source, "x", r"https?://", regex=True)
+        assert results == []
+        assert "was not found" in caplog.text
+
+    def test_strings_at_the_cap_are_scanned_whole(self, caplog) -> None:
+        source = _StringSource(["b" * (_MAX_SUBJECT_LENGTH - 20) + "http://x.test"])
+        results = GhidraBridge.search_strings(source, "x", r"https?://", regex=True)
+        assert len(results) == 1
+        assert "was not found" not in caplog.text
+
+    def test_aggregate_scan_is_deadlined(self, caplog, monkeypatch) -> None:
+        """Many long strings must not add up, even when each one is capped."""
+        monkeypatch.setattr(bridge_module, "_SCAN_DEADLINE_SECONDS", 0.0)
+        source = _StringSource(["http://a.test"] * 100)
+        results = GhidraBridge.search_strings(source, "x", r"https?://", regex=True)
+        assert results == []  # deadline already passed, so nothing is scanned
+        assert "limit" in caplog.text and "incomplete" in caplog.text
+
+    def test_deadline_does_not_fire_on_a_normal_scan(self, caplog) -> None:
+        source = _StringSource(["http://a.test"] * 500)
+        assert len(GhidraBridge.search_strings(source, "x", r"https?://", regex=True)) == 500
+        assert "incomplete" not in caplog.text
 
     def test_budget_does_not_fire_on_normal_input(self, caplog) -> None:
         source = _StringSource(["http://a.test"] * 50)

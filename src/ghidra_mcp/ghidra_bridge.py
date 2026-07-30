@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -134,8 +135,10 @@ def _serialize_result(obj: Any, depth: int = 0, max_depth: int = 3) -> Any:
 # backtracks, so `(a+)+$` against a run of 'a' costs ~4x per extra character:
 # measured 0.07s at 20 characters, 19s at 28, and >2 minutes at 32.
 #
-# A deadline cannot fix this, which is why the patterns are rejected up front
-# instead. Verified empirically: a catastrophic match holds the GIL so tightly
+# No deadline can bound a single match, which is why pathological patterns are
+# rejected up front instead of being timed out. (A deadline *between* matches is
+# still useful for the aggregate; see _SCAN_DEADLINE_SECONDS below.)
+# Verified empirically: a catastrophic match holds the GIL so tightly
 # that a competing thread retains ~2% of its throughput, and the only thing that
 # interrupts an in-flight `re` match is a signal handler — which CPython runs on
 # the main thread only. A SIGALRM deadline aborts the match in 1.0s on the main
@@ -149,8 +152,26 @@ _MAX_PATTERN_LENGTH = 1000
 # should never trigger in practice.
 _MAX_TOTAL_SCAN_BYTES = 64 * 1024 * 1024
 
-# Ceiling for emulate_function's max_steps, in the same spirit.
+# The anchored-repeat exemption (see _repeat_is_anchored) admits patterns whose
+# cost is QUADRATIC in one string's length, so the byte cap above cannot bound
+# them on its own — measured 25.9s at 51,200 characters, which extrapolates to
+# ~2.7 hours for a single 1 MB defined string. These two close that:
+#
+# _MAX_SUBJECT_LENGTH bounds one match, which is the part nothing can interrupt
+# once it starts (~0.7s worst case at this length). _SCAN_DEADLINE_SECONDS bounds
+# the aggregate, checked between strings, so a pile of long strings cannot add up.
+# Both are generous: real Ghidra strings are far shorter than 8 KB, and a normal
+# whole-binary scan finishes in well under a second.
+_MAX_SUBJECT_LENGTH = 8192
+_SCAN_DEADLINE_SECONDS = 10.0
+
+# Ceilings for the other client-supplied bounds, in the same spirit. Every one of
+# these sizes a loop or an allocation inside a call that holds the bridge lock, so
+# an unclamped value stalls every other tool call rather than just its own.
+# Shared by emulate_function's max_steps and emulate_step's count.
 _MAX_EMULATION_STEPS = 10_000_000
+# Shared by get_memory_bytes' size and emulate_step's read_memory[].size.
+_MAX_MEMORY_READ_BYTES = 4096
 
 # The structural check below walks CPython's own parse tree rather than scanning
 # the pattern text, so it cannot be fooled by escaping or nesting. `re._parser`
@@ -352,14 +373,21 @@ def _backtracking_risk(subpattern: Any) -> str | None:
     Three shapes are refused, all of which need one quantifier to be able to give
     characters back to another:
 
-    1. a quantifier wrapping a group that itself repeats — ``(a+)+``
+    1. a quantifier wrapping a group that itself repeats — ``(a+)+`` — unless the
+       group is anchored by a separator, which keeps ``(\\w+\\\\)*`` usable; see
+       _repeat_is_anchored
     2. an unbounded quantifier over an alternation — ``(a|aa)+``
     3. two unbounded quantifiers that can match the same character, with nothing
        that must consume input between them — ``.*.*=``, ``a*b?a*c``
 
     What it does not catch: ambiguity built from backreferences (``(?=(a+))\\1+``),
     and overlaps that exist only outside _PROBE_CHARS. Both are far-fetched next
-    to the shapes above, and _MAX_TOTAL_SCAN_BYTES still bounds the call.
+    to the shapes above, and the scan bounds still cap the call.
+
+    Where it is stricter than necessary: rule 2 refuses harmless quantified
+    alternations like ``(abc|def)+``, and rule 1's exemption only looks at the top
+    level of the group body, so ``((a+)b)+`` stays refused even though ``(a+b)+``
+    is allowed. Both err towards refusing, and the error message names a rewrite.
     """
     # Domain of the most recent unbounded quantifier that could still hand
     # characters to a later one. _UNSET while no such quantifier is in scope.
@@ -1120,7 +1148,9 @@ class GhidraBridge:
         """Search strings matching a pattern (substring or regex).
 
         A regex pattern is checked before use and refused if it can backtrack
-        catastrophically; see _compile_search_pattern.
+        catastrophically; see _compile_search_pattern. What survives that check can
+        still be quadratic in one string's length, so the scan is additionally
+        bounded per string and overall — see _MAX_SUBJECT_LENGTH.
         """
         all_strings = self.list_strings(binary_name, min_length=1, offset=0, limit=999999)
         results = []
@@ -1128,6 +1158,8 @@ class GhidraBridge:
         if regex:
             compiled = _compile_search_pattern(pattern, "pattern")
             scanned = 0
+            shortened = 0
+            deadline = time.monotonic() + _SCAN_DEADLINE_SECONDS
             for s in all_strings["strings"]:
                 value = s["value"]
                 if scanned + len(value) > _MAX_TOTAL_SCAN_BYTES:
@@ -1137,9 +1169,28 @@ class GhidraBridge:
                         scanned, _MAX_TOTAL_SCAN_BYTES, binary_name,
                     )
                     break
+                # Checked between strings, not during a match: nothing can
+                # interrupt `re` once it is running, which is why the per-string
+                # cap below is what bounds a single match.
+                if time.monotonic() > deadline:
+                    logger.warning(
+                        "search_strings for '%s' hit the %.0fs limit; results are "
+                        "incomplete. Narrow the pattern to scan the rest.",
+                        binary_name, _SCAN_DEADLINE_SECONDS,
+                    )
+                    break
+                if len(value) > _MAX_SUBJECT_LENGTH:
+                    value = value[:_MAX_SUBJECT_LENGTH]
+                    shortened += 1
                 scanned += len(value)
                 if compiled.search(value):
                     results.append(s)
+            if shortened:
+                logger.warning(
+                    "search_strings only examined the first %d characters of %d "
+                    "string(s) in '%s'; a match past that point was not found",
+                    _MAX_SUBJECT_LENGTH, shortened, binary_name,
+                )
         else:
             pattern_lower = pattern.lower()
             for s in all_strings["strings"]:
@@ -1461,7 +1512,7 @@ class GhidraBridge:
         self, binary_name: str, address: str, size: int = 256
     ) -> dict[str, Any]:
         """Read raw bytes from an address."""
-        size = min(size, 4096)
+        size = min(size, _MAX_MEMORY_READ_BYTES)
         program = self.get_program(binary_name)
         memory = program.getMemory()
 
@@ -1955,6 +2006,13 @@ class GhidraBridge:
         read_memory: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Single-step an existing emulator session, reading registers and memory."""
+        # Same ceiling as emulate_function, and for the same reason: this is the
+        # other client-supplied bound on a loop that calls into the JVM while
+        # holding the bridge lock, so an unclamped count stalls every other tool
+        # call for its duration. One constant rather than two — both loops step
+        # the same emulator, so a separate limit for single-stepping would be a
+        # knob with no distinct meaning.
+        count = min(count, _MAX_EMULATION_STEPS)
         self._ensure_started()
         from ghidra.util.task import ConsoleTaskMonitor  # type: ignore[import]
 
@@ -1993,7 +2051,10 @@ class GhidraBridge:
             default_space = program.getAddressFactory().getDefaultAddressSpace()
             for req in read_memory:
                 addr = default_space.getAddress(int(req["address"].removeprefix("0x"), 16))
-                size = req.get("size", 16)
+                # Clamped to the same ceiling get_memory_bytes uses: this size is
+                # client-supplied too, and it sizes a JVM read plus a Python
+                # bytes() over every element returned.
+                size = min(req.get("size", 16), _MAX_MEMORY_READ_BYTES)
                 data = emu.readMemory(addr, size)
                 memory_reads.append({
                     "address": req["address"],
