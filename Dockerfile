@@ -1,4 +1,6 @@
-FROM ubuntu:24.04 AS base
+# Overridable so CI can pull through a mirror and avoid Docker Hub rate limits.
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE} AS base
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV GHIDRA_VERSION=12.0.4

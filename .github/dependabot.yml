@@ -1,0 +1,19 @@
+version: 2
+updates:
+  # Keeps action pins current; unmaintained pins are how the buildx
+  # rate-limit failure went unnoticed.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "ci"
+
+  # Surfaces major bumps of `mcp` and `pyghidra` as PRs rather than letting
+  # an unpinned range break CI silently.
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "deps"

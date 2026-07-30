@@ -42,11 +42,54 @@ jobs:
 
   docker-build:
     runs-on: ubuntu-latest
+    permissions:
+      # Scopes GITHUB_TOKEN only. The `type=gha` build cache below authenticates
+      # with ACTIONS_RUNTIME_TOKEN / ACTIONS_RESULTS_URL, which the runner injects
+      # independently of this block, so `contents: read` does not disable caching.
+      contents: read
+    env:
+      # Indirection: the `secrets` context is not usable directly in a step `if:`.
+      DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+
+      # --- Container image sources ------------------------------------------
+      # Both images are pulled through mirror.gcr.io rather than Docker Hub.
+      #
+      # Why: anonymous Docker Hub pulls from shared GitHub-hosted runner IPs hit
+      # `toomanyrequests: You have reached your unauthenticated pull rate limit`.
+      # That failed this job while pulling moby/buildkit, before the build even
+      # started. mirror.gcr.io is an anonymous pull-through cache, so it needs no
+      # credentials and adds no secrets.
+      #
+      # Docker Hub remains the upstream of record; the mirror only caches it.
+      # Note the `library/` prefix is required for Docker Hub official images on
+      # the mirror, whereas Docker Hub itself accepts a bare `ubuntu:24.04`.
+      #
+      # If the mirror stops serving a tag or goes down, change these two values
+      # and nothing else — either:
+      #   - revert to Docker Hub (`moby/buildkit:buildx-stable-1`, `ubuntu:24.04`)
+      #     and set the DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets so the login
+      #     step below runs and lifts the rate limit; or
+      #   - point at another pull-through mirror, or a copy pushed to ghcr.io.
+      BUILDKIT_IMAGE: mirror.gcr.io/moby/buildkit:buildx-stable-1
+      BASE_IMAGE: mirror.gcr.io/library/ubuntu:24.04
     steps:
       - uses: actions/checkout@v4
 
+      # Optional. Only runs if the secrets are configured; raises Docker Hub
+      # rate limits for both the buildkit and base-image pulls.
+      - name: Log in to Docker Hub
+        if: ${{ env.DH_USER != '' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # The docker-container driver pulls moby/buildkit (see BUILDKIT_IMAGE above).
+      # Staying on this driver (rather than `driver: docker`) keeps type=gha caching.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
 
       - name: Build Docker image
         uses: docker/build-push-action@v6
@@ -55,5 +98,7 @@ jobs:
           push: false
           load: true
           tags: ghidra-mcp:ci
+          build-args: |
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
