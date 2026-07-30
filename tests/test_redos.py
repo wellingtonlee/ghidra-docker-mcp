@@ -91,6 +91,7 @@ CATASTROPHIC = [
     r"(\w+)*$",
     r"(\w+\w)*$",
     r"((a+))+",                       # doubly wrapped, still unanchored
+    r"(a+a)+$",                       # separator the inner quantifier also matches
 ]
 
 
@@ -134,6 +135,89 @@ class TestPatternClassification:
 
     def test_no_legitimate_pattern_is_accidentally_in_both_lists(self) -> None:
         assert not set(LEGITIMATE) & set(CATASTROPHIC)
+
+
+class TestAnchoredRepeats:
+    """The one exemption to the nesting rule, and the line it draws.
+
+    `(X+sep)*` is safe when `sep` is something `X` cannot match, because every
+    iteration must consume `sep` and the split points stop being negotiable. That
+    is the difference between a Windows path pattern and `(\\w+)*$`, and getting
+    it wrong in either direction matters: too strict guts path matching, too loose
+    lets the reported bug back in.
+    """
+
+    @pytest.mark.parametrize(
+        ("allowed", "refused", "difference"),
+        [
+            (r"(a+b)+", r"(a+a)+", "b is disjoint from a; the second separator is not"),
+            (r"(\w+\\)*", r"(\w+\w)*", "a backslash is not a word character"),
+            (r"(\w+\.)*", r"(\w+.)*", "an escaped dot is a literal; a bare dot matches anything"),
+        ],
+    )
+    def test_only_a_disjoint_separator_earns_the_exemption(
+        self, allowed: str, refused: str, difference: str
+    ) -> None:
+        assert _backtracking_risk(re_parser.parse(allowed)) is None, difference
+        assert _backtracking_risk(re_parser.parse(refused)) is not None, difference
+
+    def test_a_repeat_with_no_separator_is_still_refused(self) -> None:
+        """The whole shape of the reported bug: nothing to pin the boundaries."""
+        for pattern in (r"(a+)+", r"(\w+)*", r"([a-z]+)*"):
+            assert _backtracking_risk(re_parser.parse(pattern)) is not None, pattern
+
+    def test_windows_path_pattern_actually_matches(self) -> None:
+        """Allowing the pattern is only useful if it still finds paths."""
+        source = _StringSource([
+            r"C:\Windows\System32\evil.exe",
+            r"payload.exe",
+            "not a path at all",
+            r"D:\tmp\a\b\c\dropper.exe",
+        ])
+        results = GhidraBridge.search_strings(
+            source, "x", r"([A-Z]:\\)?(\w+\\)*\w+\.exe", regex=True
+        )
+        assert [r["value"] for r in results] == [
+            r"C:\Windows\System32\evil.exe",
+            r"payload.exe",
+            r"D:\tmp\a\b\c\dropper.exe",
+        ]
+
+    def test_dotted_name_pattern_actually_matches(self) -> None:
+        source = _StringSource(["kernel32.dll.old", "com.example.Class", "plain"])
+        results = GhidraBridge.search_strings(source, "x", r"(\w+\.)*\w+", regex=True)
+        assert len(results) == 3  # every string contains a dotted-or-plain name
+
+    def test_deeper_nesting_stays_refused(self) -> None:
+        """A disclosed conservative limit: only the body's top level is scanned.
+
+        `((a+)b)+` is safe by the same argument as `(a+b)+`, but the separator sits
+        behind a group so the scan does not pair them up. Refusing is the
+        fail-closed direction and this shape does not occur in practice; it is
+        recorded here so the behaviour is deliberate rather than a surprise.
+        """
+        assert _backtracking_risk(re_parser.parse(r"((a+)b)+")) is not None
+
+
+class TestAlternations:
+    """Rule 2 refuses *quantified* alternations only."""
+
+    @pytest.mark.parametrize(
+        "pattern",
+        [r"(?:GET|POST) /\S*", r"\.(dll|exe|sys)$", r"(cmd|powershell)\.exe", r"a|b|c"],
+    )
+    def test_unquantified_alternations_are_unaffected(self, pattern: str) -> None:
+        assert _backtracking_risk(re_parser.parse(pattern)) is None
+
+    @pytest.mark.parametrize("pattern", [r"(a|aa)+$", r"(abc|def)+"])
+    def test_quantified_alternations_are_refused(self, pattern: str) -> None:
+        """`(a|aa)+` is genuinely exponential; `(abc|def)+` is a knowing overreach.
+
+        Telling them apart needs first-set overlap analysis across branches, and
+        repeating an alternation has no real use in a substring search, so both
+        are refused and the error message says how to rewrite.
+        """
+        assert _backtracking_risk(re_parser.parse(pattern)) is not None
 
 
 class TestCompileGuard:
