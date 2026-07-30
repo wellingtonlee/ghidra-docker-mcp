@@ -127,6 +127,314 @@ def _serialize_result(obj: Any, depth: int = 0, max_depth: int = 3) -> Any:
     return str(obj)
 
 
+# ── Bounding client-supplied regexes (ReDoS) ─────────────────────
+# `search_strings(regex=True)` and `search_instructions` compile a pattern from
+# the client and run it against text from a binary the same client can supply via
+# `upload_binary`, so it controls both the pattern and the subject. Python's `re`
+# backtracks, so `(a+)+$` against a run of 'a' costs ~4x per extra character:
+# measured 0.07s at 20 characters, 19s at 28, and >2 minutes at 32.
+#
+# A deadline cannot fix this, which is why the patterns are rejected up front
+# instead. Verified empirically: a catastrophic match holds the GIL so tightly
+# that a competing thread retains ~2% of its throughput, and the only thing that
+# interrupts an in-flight `re` match is a signal handler — which CPython runs on
+# the main thread only. A SIGALRM deadline aborts the match in 1.0s on the main
+# thread and does nothing at all on a worker thread, and MCP runs every sync tool
+# handler on a worker thread. There is no API to cancel someone else's match.
+# (Running the match in a child process would give a real deadline, but this
+# process hosts a JVM, and forking with a live JVM is its own hazard.)
+_MAX_PATTERN_LENGTH = 1000
+# Belt-and-braces bound on a whole call, in case a pattern gets past the checks
+# below. Generous: a large binary yields a few MB of strings in total, so this
+# should never trigger in practice.
+_MAX_TOTAL_SCAN_BYTES = 64 * 1024 * 1024
+
+# Ceiling for emulate_function's max_steps, in the same spirit.
+_MAX_EMULATION_STEPS = 10_000_000
+
+# The structural check below walks CPython's own parse tree rather than scanning
+# the pattern text, so it cannot be fooled by escaping or nesting. `re._parser`
+# is private (it was `sre_parse` before 3.11) — test_redos.py pins the handful of
+# names used here so a Python upgrade that moves them fails in CI rather than
+# silently disabling the check. If it ever does move, regex mode refuses to run
+# rather than running unguarded; substring search is unaffected.
+try:
+    from re import _constants as _re_constants
+    from re import _parser as _re_parser
+
+    _REPEAT_OPS = {_re_constants.MAX_REPEAT, _re_constants.MIN_REPEAT}
+    if hasattr(_re_constants, "POSSESSIVE_REPEAT"):
+        _REPEAT_OPS.add(_re_constants.POSSESSIVE_REPEAT)
+    _ZERO_WIDTH_OPS = {_re_constants.AT, _re_constants.ASSERT, _re_constants.ASSERT_NOT}
+    _REGEX_ANALYZER_AVAILABLE = True
+except Exception:  # pragma: no cover - only on a Python that moved re internals
+    _REGEX_ANALYZER_AVAILABLE = False
+
+# Characters used to decide whether two quantifiers can match the same input.
+# ASCII plus a couple of representatives: an overlap that exists only outside
+# this set is not detected, which is an accepted limit.
+_PROBE_CHARS = frozenset(chr(c) for c in range(32, 127)) | {"\t", "\n", "\x00", "\xe9"}
+
+# Distinct from None, which _first_chars uses for "could match anything".
+_UNSET = object()
+
+
+def _quantified_body(op: Any, av: Any) -> Any:
+    """The subpattern a repeat or group applies to, or None for other nodes."""
+    if op in _REPEAT_OPS:
+        return av[2]
+    if op is _re_constants.SUBPATTERN:
+        return av[3]
+    if hasattr(_re_constants, "ATOMIC_GROUP") and op is _re_constants.ATOMIC_GROUP:
+        return av
+    return None
+
+
+def _child_subpatterns(op: Any, av: Any) -> list[Any]:
+    """Every subpattern nested directly inside this node."""
+    if op is _re_constants.BRANCH:
+        return list(av[1])
+    if op in (_re_constants.ASSERT, _re_constants.ASSERT_NOT):
+        return [av[1]]
+    body = _quantified_body(op, av)
+    return [body] if body is not None else []
+
+
+def _is_unbounded(op: Any, av: Any) -> bool:
+    """Whether this node is a quantifier with no upper limit (`*`, `+`, `{n,}`)."""
+    return op in _REPEAT_OPS and av[1] is _re_constants.MAXREPEAT
+
+
+def _has_unbounded(subpattern: Any) -> bool:
+    return any(
+        _is_unbounded(op, av) or any(_has_unbounded(c) for c in _child_subpatterns(op, av))
+        for op, av in subpattern
+    )
+
+
+def _has_branch(subpattern: Any) -> bool:
+    return any(
+        op is _re_constants.BRANCH or any(_has_branch(c) for c in _child_subpatterns(op, av))
+        for op, av in subpattern
+    )
+
+
+def _category_matches(name: str, char: str) -> bool | None:
+    """Whether a \\d-style category matches `char`; None if the category is unknown."""
+    is_word = char.isalnum() or char == "_"
+    return {
+        "CATEGORY_DIGIT": char.isdigit(),
+        "CATEGORY_NOT_DIGIT": not char.isdigit(),
+        "CATEGORY_SPACE": char.isspace(),
+        "CATEGORY_NOT_SPACE": not char.isspace(),
+        "CATEGORY_WORD": is_word,
+        "CATEGORY_NOT_WORD": not is_word,
+    }.get(name)
+
+
+def _first_chars(subpattern: Any) -> set[str] | None:
+    """Characters `subpattern` can start with, or None if undetermined.
+
+    None means "assume anything": callers treat it as overlapping, so an
+    unanalysable construct is refused rather than waved through.
+    """
+    for op, av in subpattern:
+        if op in _ZERO_WIDTH_OPS:
+            continue  # consumes nothing; the next node decides the first character
+        if op is _re_constants.LITERAL:
+            return {chr(av)}
+        if op is _re_constants.NOT_LITERAL:
+            return set(_PROBE_CHARS) - {chr(av)}
+        if op is _re_constants.ANY:
+            return set(_PROBE_CHARS)
+        if op is _re_constants.IN:
+            return _charset_members(av)
+        if op is _re_constants.BRANCH:
+            members: set[str] = set()
+            for branch in av[1]:
+                branch_first = _first_chars(branch)
+                if branch_first is None:
+                    return None
+                members |= branch_first
+            return members
+        body = _quantified_body(op, av)
+        if body is None:
+            return None
+        body_first = _first_chars(body)
+        if body_first is None:
+            return None
+        if op in _REPEAT_OPS and av[0] == 0:
+            continue  # optional, so a later node can also supply the first character
+        return body_first
+    return set()
+
+
+def _charset_members(items: Any) -> set[str] | None:
+    """Expand a character class into the probe characters it matches.
+
+    Ranges are intersected with _PROBE_CHARS rather than materialised: the
+    result is only ever compared against other probe sets, and expanding
+    ``[\\x00-\\U0010ffff]`` literally would build a million-element set (0.3s
+    each), handing the caller a way to make this check itself the slow part.
+    """
+    members: set[str] = set()
+    negated = False
+    for op, av in items:
+        if op is _re_constants.NEGATE:
+            negated = True
+        elif op is _re_constants.LITERAL:
+            members.add(chr(av))
+        elif op is _re_constants.RANGE:
+            members |= {c for c in _PROBE_CHARS if av[0] <= ord(c) <= av[1]}
+        elif op is _re_constants.CATEGORY:
+            matched = [c for c in _PROBE_CHARS if _category_matches(av.name, c)]
+            if not matched and _category_matches(av.name, "a") is None:
+                return None  # unknown category
+            members |= set(matched)
+        else:
+            return None
+    return (set(_PROBE_CHARS) - members) if negated else members
+
+
+def _is_nullable(op: Any, av: Any) -> bool:
+    """Whether this node can match without consuming a character."""
+    if op in _ZERO_WIDTH_OPS:
+        return True
+    if op in _REPEAT_OPS:
+        return av[0] == 0
+    body = _quantified_body(op, av)
+    return body is not None and all(_is_nullable(o, a) for o, a in body)
+
+
+def _repeat_is_anchored(body: Any) -> bool:
+    """Whether repeating `body` is safe despite it holding an unbounded quantifier.
+
+    `(a+)+` blows up because inner and outer can split one run of characters many
+    ways. If every iteration must ALSO consume something the inner quantifier
+    cannot match — the `\\` in `(\\w+\\\\)*`, a plain Windows path idiom — the
+    iterations are pinned to those separators, the split stops being ambiguous,
+    and cost becomes polynomial instead of exponential. Measured:
+    `([A-Z]:\\\\)?(\\w+\\\\)*\\w+\\.exe` grows ~16x per 4x of input (quadratic),
+    where `(\\w+)*$` grows ~16x per FOUR characters.
+
+    Conservative on both counts: only top-level nodes of the body are considered,
+    and a domain that cannot be determined means "not anchored", so the caller
+    still refuses.
+    """
+    # A capturing group wraps the repeated sequence in a single SUBPATTERN node
+    # (`(\\w+\\\\)*`), while `(?:...)` does not. Without unwrapping, a scan of the
+    # body's top level sees only the group and misses the separator inside it.
+    nodes = list(body)
+    while len(nodes) == 1 and nodes[0][0] is _re_constants.SUBPATTERN:
+        nodes = list(nodes[0][1][3])
+
+    inner: set[str] = set()
+    for op, av in nodes:
+        if _is_unbounded(op, av):
+            domain = _first_chars(av[2])
+            if domain is None:
+                return False
+            inner |= domain
+    if not inner:
+        return False
+    for op, av in nodes:
+        if _is_unbounded(op, av) or _is_nullable(op, av):
+            continue
+        domain = _first_chars([(op, av)])
+        if domain is not None and not (domain & inner):
+            return True
+    return False
+
+
+def _backtracking_risk(subpattern: Any) -> str | None:
+    """Describe why `subpattern` can backtrack catastrophically, or None if safe.
+
+    Three shapes are refused, all of which need one quantifier to be able to give
+    characters back to another:
+
+    1. a quantifier wrapping a group that itself repeats — ``(a+)+``
+    2. an unbounded quantifier over an alternation — ``(a|aa)+``
+    3. two unbounded quantifiers that can match the same character, with nothing
+       that must consume input between them — ``.*.*=``, ``a*b?a*c``
+
+    What it does not catch: ambiguity built from backreferences (``(?=(a+))\\1+``),
+    and overlaps that exist only outside _PROBE_CHARS. Both are far-fetched next
+    to the shapes above, and _MAX_TOTAL_SCAN_BYTES still bounds the call.
+    """
+    # Domain of the most recent unbounded quantifier that could still hand
+    # characters to a later one. _UNSET while no such quantifier is in scope.
+    pending: Any = _UNSET
+    for op, av in subpattern:
+        if _is_unbounded(op, av):
+            body = av[2]
+            anchored = _repeat_is_anchored(body)
+            if _has_unbounded(body) and not anchored:
+                return "a quantifier applied to a group that itself contains an unbounded quantifier"
+            if _has_branch(body):
+                return "an unbounded quantifier applied to a group containing an alternation"
+            domain = _first_chars(body)
+            if pending is not _UNSET and (
+                pending is None or domain is None or (pending & domain)
+            ):
+                return "two unbounded quantifiers that can match the same character"
+            # An anchored repeat consumes its separator on every iteration, so it
+            # cannot hand characters to a later quantifier either: chain restarts.
+            pending = _UNSET if anchored else domain
+            continue
+
+        for child in _child_subpatterns(op, av):
+            nested = _backtracking_risk(child)
+            if nested:
+                return nested
+        if not _is_nullable(op, av):
+            # This node must consume input, so it separates the quantifiers
+            # around it and the ambiguity chain restarts.
+            pending = _UNSET
+    return None
+
+
+def _compile_search_pattern(pattern: str, param: str) -> Any:
+    """Compile a client-supplied regex, refusing ones that can hang the server.
+
+    Raises ValueError with an explanation a caller can act on, since the tool
+    surfaces it as the error text for the failed call.
+    """
+    import re
+
+    if not _REGEX_ANALYZER_AVAILABLE:  # pragma: no cover - see the import above
+        raise ValueError(
+            "Regex search is unavailable on this Python build because the "
+            f"pattern-safety check could not be loaded. Retry {param!r} as a "
+            "literal substring search (regex=False)."
+        )
+    if len(pattern) > _MAX_PATTERN_LENGTH:
+        raise ValueError(
+            f"{param} is {len(pattern)} characters, over the "
+            f"{_MAX_PATTERN_LENGTH}-character limit."
+        )
+    # Both the parser and the walk below recurse per nesting level, so a pattern
+    # like "("*500 exhausts the stack. Reported as a refusal rather than allowed
+    # to surface as an unexpected RecursionError.
+    try:
+        parsed = _re_parser.parse(pattern)
+        risk = _backtracking_risk(parsed)
+    except re.error as exc:
+        raise ValueError(f"{param} is not a valid regular expression: {exc}") from exc
+    except RecursionError as exc:
+        raise ValueError(f"{param} is nested too deeply to analyze.") from exc
+
+    if risk is not None:
+        raise ValueError(
+            f"{param} was refused because it contains {risk}. On an input crafted "
+            "to defeat it, such a pattern can run for hours before failing, and it "
+            "would block every other request for that whole time. Collapse the "
+            "overlapping quantifiers — '(\\w+)+' becomes '\\w+', '.*.*' becomes "
+            f"'.*' — or search for a literal substring (regex=False). "
+            f"Pattern: {pattern!r}"
+        )
+    return re.compile(pattern, re.IGNORECASE)
+
+
 def _synchronized(method: Callable[..., Any]) -> Callable[..., Any]:
     """Wrap a bridge method so it runs while holding ``self._lock``."""
 
@@ -809,16 +1117,28 @@ class GhidraBridge:
     def search_strings(
         self, binary_name: str, pattern: str, regex: bool = False
     ) -> list[dict[str, Any]]:
-        """Search strings matching a pattern (substring or regex)."""
-        import re
+        """Search strings matching a pattern (substring or regex).
 
+        A regex pattern is checked before use and refused if it can backtrack
+        catastrophically; see _compile_search_pattern.
+        """
         all_strings = self.list_strings(binary_name, min_length=1, offset=0, limit=999999)
         results = []
 
         if regex:
-            compiled = re.compile(pattern, re.IGNORECASE)
+            compiled = _compile_search_pattern(pattern, "pattern")
+            scanned = 0
             for s in all_strings["strings"]:
-                if compiled.search(s["value"]):
+                value = s["value"]
+                if scanned + len(value) > _MAX_TOTAL_SCAN_BYTES:
+                    logger.warning(
+                        "search_strings stopped after %d characters (limit %d); "
+                        "results for '%s' are incomplete",
+                        scanned, _MAX_TOTAL_SCAN_BYTES, binary_name,
+                    )
+                    break
+                scanned += len(value)
+                if compiled.search(value):
                     results.append(s)
         else:
             pattern_lower = pattern.lower()
@@ -1192,15 +1512,23 @@ class GhidraBridge:
         operand_pattern: str | None = None,
         max_results: int = 100,
     ) -> dict[str, Any]:
-        """Search instructions by mnemonic regex, optionally matching operands."""
-        import re
+        """Search instructions by mnemonic regex, optionally matching operands.
 
+        Both patterns are checked before use and refused if they can backtrack
+        catastrophically; see _compile_search_pattern. Mnemonics are short, but
+        operand text carries symbol names, which the binary controls and which
+        can be long enough for a hostile pattern to blow up on.
+        """
         program = self.get_program(binary_name)
         listing = program.getListing()
         fm = program.getFunctionManager()
 
-        mnemonic_re = re.compile(mnemonic_pattern, re.IGNORECASE)
-        operand_re = re.compile(operand_pattern, re.IGNORECASE) if operand_pattern else None
+        mnemonic_re = _compile_search_pattern(mnemonic_pattern, "mnemonic_pattern")
+        operand_re = (
+            _compile_search_pattern(operand_pattern, "operand_pattern")
+            if operand_pattern
+            else None
+        )
 
         matches = []
         total = 0
@@ -1507,6 +1835,11 @@ class GhidraBridge:
         the function returns (sentinel breakpoint) or max_steps is reached,
         then extracts the return value.
         """
+        # Clamped like get_memory_bytes' size and get_call_graph's depth: the
+        # step loop runs while holding the bridge lock, so an unclamped
+        # max_steps lets one call stall every other request for as long as it
+        # likes. The ceiling is far above any realistic emulation.
+        max_steps = min(max_steps, _MAX_EMULATION_STEPS)
         self._ensure_started()
         from ghidra.util.task import ConsoleTaskMonitor  # type: ignore[import]
 

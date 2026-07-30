@@ -1,0 +1,374 @@
+"""Tests that a client-supplied regex cannot hang the server (ReDoS).
+
+`search_strings(regex=True)` and `search_instructions` take a pattern from the
+client and run it against text from a binary the same client can upload, so it
+controls both sides of the match. Python's `re` backtracks, and an in-flight
+match cannot be interrupted from another thread, so pathological patterns are
+refused before they reach the engine.
+
+These tests avoid asserting wall-clock durations wherever possible — a loaded CI
+box makes timing flaky. The guarantee is asserted structurally instead: the
+pattern is *rejected*, so no match ever runs. The single timing assertion
+(test_refusal_is_immediate) distinguishes microseconds from minutes with a 2s
+budget, so it has roughly a 100,000x margin.
+"""
+
+from __future__ import annotations
+
+import sys
+import threading
+import time
+import types
+from re import _constants as re_constants
+from re import _parser as re_parser
+from unittest.mock import MagicMock
+
+import pytest
+
+from ghidra_mcp.ghidra_bridge import (
+    _MAX_EMULATION_STEPS,
+    _MAX_PATTERN_LENGTH,
+    _MAX_TOTAL_SCAN_BYTES,
+    _REGEX_ANALYZER_AVAILABLE,
+    GhidraBridge,
+    _backtracking_risk,
+    _compile_search_pattern,
+)
+
+# Patterns a malware analyst genuinely writes. Every one must keep working — a
+# guard that breaks these is worse than the bug it fixes.
+LEGITIMATE = [
+    r"https?://",
+    r"[A-Za-z0-9+/]{20,}=",
+    r"\\x[0-9a-f]{2}",
+    r"[\w.-]+@[\w.-]+\.\w+",
+    r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}",
+    r"^SELECT .* FROM",
+    r"a+b+c+",
+    r"\d+\s+\w+",
+    r"(?:GET|POST) /\S*",
+    r"User-Agent: .*",
+    r"\d{1,3}(\.\d{1,3}){3}",
+    r"(?:abc)+(?:def)+",
+    r"HKEY_[A-Z_]+\\.*",
+    r"[0-9a-f]{32}",
+    r"(?i)cmd\.exe /c .*",
+    r"\bhttp://\S+\b",
+    r"CreateRemoteThread",
+    r"\.(dll|exe|sys)$",
+    # Anchored repeats: the group holds an unbounded quantifier, but every
+    # iteration must also consume a separator the quantifier cannot match, which
+    # pins the split and keeps cost polynomial. These are core RE idioms and were
+    # false-positived by the first version of the guard.
+    r"([A-Z]:\\)?(\w+\\)*\w+\.exe",   # Windows path
+    r"(\w+\.)*\w+",                   # dotted name
+    r"(?:\w+\\)*x",                   # same, non-capturing
+    r"(a+b)*",                        # minimal anchored form
+    r"([0-9a-f]{2})+",                # hex byte pairs (inner is bounded)
+]
+
+# Each of these makes `re` backtrack super-linearly. The first is the reported
+# bug: measured 0.07s at 20 characters, 19s at 28, over 2 minutes at 32.
+CATASTROPHIC = [
+    r"(a+)+$",           # nested quantifier — the reported bug
+    r"(a*)*b",
+    r"([a-z]+)*$",
+    r"(?:a+)+$",
+    r"(\s*)*$",
+    r"(a+){2,}",
+    r"(x+x+)+y",
+    r"(a|aa)+$",         # ambiguous alternation under a quantifier
+    r"(a|a?)+$",
+    r".*.*=.*",          # adjacent overlapping quantifiers (polynomial)
+    r"a*a*a*a*b",        # 14.5s at only 256 characters
+    r"a*b?a*b?a*c",      # ambiguity separated by optional nodes
+    r"\w+\w+\w+$",
+    r".*\d*x",
+    r"[a-z]+[a-c]+!",
+    # The contrast cases for the anchored-repeat allowance above: no separator, or
+    # a separator the inner quantifier can also match, so the split stays
+    # ambiguous. Loosening rule 1 must not reach these.
+    r"(\w+)*$",
+    r"(\w+\w)*$",
+    r"((a+))+",                       # doubly wrapped, still unanchored
+]
+
+
+class _StringSource:
+    """Minimal stand-in for the bridge state `search_strings` reads.
+
+    `search_strings` only needs `list_strings`, so binding the real unbound
+    method to this keeps the test free of JVM-backed state while still
+    exercising the real implementation rather than the conftest mock's.
+    """
+
+    def __init__(self, values: list[str] | None = None) -> None:
+        self._values = ["harmless"] if values is None else values
+        # search_strings is wrapped by the bridge lock, so the wrapper needs one.
+        self._lock = threading.RLock()
+
+    def list_strings(self, binary_name: str, **kwargs: object) -> dict[str, object]:
+        return {
+            "strings": [
+                {"address": f"0x{i:08x}", "value": v, "length": len(v)}
+                for i, v in enumerate(self._values)
+            ],
+            "total": len(self._values),
+        }
+
+
+class TestPatternClassification:
+    """The analyzer's verdicts, asserted directly on the parse tree."""
+
+    @pytest.mark.parametrize("pattern", LEGITIMATE)
+    def test_legitimate_patterns_are_allowed(self, pattern: str) -> None:
+        assert _backtracking_risk(re_parser.parse(pattern)) is None, (
+            f"{pattern!r} is a realistic triage pattern and must not be refused"
+        )
+
+    @pytest.mark.parametrize("pattern", CATASTROPHIC)
+    def test_catastrophic_patterns_are_refused(self, pattern: str) -> None:
+        assert _backtracking_risk(re_parser.parse(pattern)) is not None, (
+            f"{pattern!r} can backtrack catastrophically and must be refused"
+        )
+
+    def test_no_legitimate_pattern_is_accidentally_in_both_lists(self) -> None:
+        assert not set(LEGITIMATE) & set(CATASTROPHIC)
+
+
+class TestCompileGuard:
+    """_compile_search_pattern: what a caller gets back, and what it is told."""
+
+    def test_returns_a_usable_case_insensitive_pattern(self) -> None:
+        compiled = _compile_search_pattern(r"https?://", "pattern")
+        assert compiled.search("HTTP://EVIL.EXAMPLE"), "case-insensitivity was dropped"
+        assert compiled.search("nothing here") is None
+
+    def test_reported_bug_is_refused(self) -> None:
+        with pytest.raises(ValueError) as exc:
+            _compile_search_pattern(r"(a+)+$", "pattern")
+        message = str(exc.value)
+        # A caller has to be able to act on this, so it names the parameter, the
+        # reason, a rewrite, and the escape hatch.
+        assert "pattern" in message
+        assert "unbounded quantifier" in message
+        assert "regex=False" in message
+        assert "(a+)+$" in message
+
+    def test_refusal_names_the_offending_parameter(self) -> None:
+        with pytest.raises(ValueError, match="operand_pattern"):
+            _compile_search_pattern(r"(a+)+$", "operand_pattern")
+
+    def test_overlong_pattern_is_refused_and_states_the_limit(self) -> None:
+        with pytest.raises(ValueError, match=str(_MAX_PATTERN_LENGTH)):
+            _compile_search_pattern("a" * (_MAX_PATTERN_LENGTH + 1), "pattern")
+
+    def test_pattern_at_the_length_limit_is_allowed(self) -> None:
+        assert _compile_search_pattern("a" * _MAX_PATTERN_LENGTH, "pattern") is not None
+
+    def test_invalid_regex_becomes_a_value_error(self) -> None:
+        """Not re.error: the tool layer turns ValueError into a clean is_error."""
+        with pytest.raises(ValueError, match="not a valid regular expression"):
+            _compile_search_pattern(r"(unclosed", "pattern")
+
+    def test_deeply_nested_pattern_is_refused_not_a_recursion_error(self) -> None:
+        """The parser recurses per nesting level; that must not leak out raw."""
+        with pytest.raises(ValueError, match="nested too deeply"):
+            _compile_search_pattern("(" * 499 + "a" + ")" * 499, "pattern")
+
+    @pytest.mark.parametrize(
+        "pattern",
+        [
+            r"[\x00-\U0010ffff]+",          # full Unicode range
+            r"[\x00-\U0010ffff]+x[\x00-\U0010ffff]+",
+            "[a-z]" * 199,                  # many classes, at the length cap
+            "(a)" * 300,                    # many groups
+            "(" * 300 + "a" + ")" * 300,    # deep but analysable nesting
+        ],
+    )
+    def test_the_check_itself_stays_cheap(self, pattern: str) -> None:
+        """A guard that is slow to *decide* just moves the DoS into the guard.
+
+        Expanding `[\\x00-\\U0010ffff]` into a real character set cost 0.3s per
+        occurrence before ranges were intersected with the probe alphabet, so a
+        handful of them in one pattern was its own denial of service.
+        """
+        started = time.perf_counter()
+        try:
+            _compile_search_pattern(pattern, "pattern")
+        except ValueError:
+            pass  # refusing is fine; taking a long time to decide is not
+        assert time.perf_counter() - started < 1.0
+
+    def test_refusal_is_immediate(self) -> None:
+        """The whole point: no matching time is ever spent.
+
+        `(a+)+$` runs for minutes if it reaches the engine, so this 2s budget is
+        checking "never ran" rather than "ran quickly".
+        """
+        started = time.perf_counter()
+        with pytest.raises(ValueError):
+            _compile_search_pattern(r"(a+)+$", "pattern")
+        assert time.perf_counter() - started < 2.0
+
+
+class TestSearchStrings:
+    """The guard is reached through the bridge method, not only in isolation."""
+
+    def test_hostile_pattern_is_refused(self) -> None:
+        """A bridge that skipped the check would hang this test, not fail it."""
+        with pytest.raises(ValueError, match="unbounded quantifier"):
+            GhidraBridge.search_strings(_StringSource(), "x", r"(a+)+$", regex=True)
+
+    def test_hostile_pattern_against_its_worst_case_input(self) -> None:
+        """The exact shape from the audit: hostile pattern, hostile subject.
+
+        A 40-character run of 'a' is far past the ~4x-per-character curve, so
+        reaching the engine here means never returning.
+        """
+        source = _StringSource(["a" * 40])
+        with pytest.raises(ValueError):
+            GhidraBridge.search_strings(source, "x", r"(a+)+$", regex=True)
+
+    def test_legitimate_pattern_still_matches(self) -> None:
+        source = _StringSource(["http://evil.example/c2", "hello", "https://x.test"])
+        results = GhidraBridge.search_strings(source, "x", r"https?://", regex=True)
+        assert [r["value"] for r in results] == [
+            "http://evil.example/c2",
+            "https://x.test",
+        ]
+
+    def test_matching_is_case_insensitive_as_before(self) -> None:
+        source = _StringSource(["HTTP://EVIL.EXAMPLE"])
+        results = GhidraBridge.search_strings(source, "x", r"https?://", regex=True)
+        assert len(results) == 1
+
+    def test_substring_mode_is_untouched(self) -> None:
+        """regex=False must not go near the analyzer — the pattern is literal text."""
+        source = _StringSource(["(a+)+$ literally", "nope"])
+        results = GhidraBridge.search_strings(source, "x", r"(a+)+$", regex=False)
+        assert [r["value"] for r in results] == ["(a+)+$ literally"]
+
+    def test_total_scan_is_bounded(self, caplog) -> None:
+        """Pathological input volume stops the scan instead of grinding on."""
+        source = _StringSource(["a" * (_MAX_TOTAL_SCAN_BYTES + 1), "http://late.example"])
+        results = GhidraBridge.search_strings(source, "x", r"https?://", regex=True)
+        # The first string alone exceeds the budget, so the scan stops there.
+        assert results == []
+        assert "incomplete" in caplog.text
+
+    def test_budget_does_not_fire_on_normal_input(self, caplog) -> None:
+        source = _StringSource(["http://a.test"] * 50)
+        results = GhidraBridge.search_strings(source, "x", r"https?://", regex=True)
+        assert len(results) == 50
+        assert "incomplete" not in caplog.text
+
+
+class TestSearchInstructions:
+    """Both of its patterns are client-supplied, so both are guarded."""
+
+    def test_mnemonic_pattern_is_guarded(self) -> None:
+        bridge = MagicMock()
+        with pytest.raises(ValueError, match="mnemonic_pattern"):
+            GhidraBridge.search_instructions(bridge, "x", r"(a+)+$")
+
+    def test_operand_pattern_is_guarded(self) -> None:
+        """Operand text carries symbol names, which the binary controls."""
+        bridge = MagicMock()
+        with pytest.raises(ValueError, match="operand_pattern"):
+            GhidraBridge.search_instructions(bridge, "x", r"xor", operand_pattern=r"(a+)+$")
+
+    def test_legitimate_patterns_reach_the_listing(self) -> None:
+        bridge = MagicMock()
+        bridge.get_program.return_value.getListing.return_value.getInstructions.return_value = []
+        result = GhidraBridge.search_instructions(bridge, "x", r"xor|sub", operand_pattern=r"\w+")
+        assert result["matches"] == []
+        assert result["pattern"] == "xor|sub"
+
+
+class TestAnalyzerAvailability:
+    """The check leans on private `re` internals; pin them so a move is loud."""
+
+    def test_analyzer_loaded(self) -> None:
+        """If this fails on a new Python, regex search fails closed — fix the import."""
+        assert _REGEX_ANALYZER_AVAILABLE, (
+            "re._parser/_constants moved, so _compile_search_pattern now refuses "
+            "every regex search. Update the import in ghidra_bridge.py."
+        )
+
+    def test_private_re_names_still_exist(self) -> None:
+        for name in (
+            "MAX_REPEAT", "MIN_REPEAT", "MAXREPEAT", "SUBPATTERN", "BRANCH",
+            "LITERAL", "NOT_LITERAL", "ANY", "IN", "NEGATE", "RANGE",
+            "CATEGORY", "AT", "ASSERT", "ASSERT_NOT",
+        ):
+            assert hasattr(re_constants, name), f"re._constants.{name} is gone"
+        assert callable(re_parser.parse)
+
+    def test_parse_tree_shape_is_what_the_walker_expects(self) -> None:
+        """Pins the tuple layout the helpers index into."""
+        op, av = re_parser.parse(r"a+")[0]
+        assert op is re_constants.MAX_REPEAT
+        assert av[0] == 1
+        assert av[1] is re_constants.MAXREPEAT
+        assert list(av[2])[0][0] is re_constants.LITERAL
+
+    def test_refusing_all_regex_beats_running_unguarded(self) -> None:
+        """Document the fail-closed choice, and prove the message says why."""
+        import ghidra_mcp.ghidra_bridge as bridge_mod
+
+        original = bridge_mod._REGEX_ANALYZER_AVAILABLE
+        bridge_mod._REGEX_ANALYZER_AVAILABLE = False
+        try:
+            with pytest.raises(ValueError, match="regex=False"):
+                _compile_search_pattern(r"https?://", "pattern")
+        finally:
+            bridge_mod._REGEX_ANALYZER_AVAILABLE = original
+
+
+@pytest.fixture
+def stub_ghidra_task_module(monkeypatch):
+    """Satisfy `from ghidra.util.task import ConsoleTaskMonitor` without a JVM.
+
+    Installed via monkeypatch so the fake packages are removed afterwards and
+    cannot make `import ghidra` succeed for any other test module.
+    """
+    for name in ("ghidra", "ghidra.util", "ghidra.util.task"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setattr(
+        sys.modules["ghidra.util.task"], "ConsoleTaskMonitor", MagicMock, raising=False
+    )
+
+
+class TestEmulationStepClamp:
+    """emulate_function's max_steps runs a loop while holding the bridge lock."""
+
+    def test_ceiling_is_generous(self) -> None:
+        """Well above any real emulation, so no legitimate call is truncated."""
+        assert _MAX_EMULATION_STEPS >= 1_000_000
+
+    @staticmethod
+    def _emulating_bridge() -> MagicMock:
+        """A bridge whose emulator reports an immediate breakpoint.
+
+        That exits the step loop on the first iteration, so the returned
+        `max_steps` reflects the clamp rather than how long the loop ran.
+        """
+        bridge = MagicMock()
+        emu = MagicMock()
+        emu.getEmulateExecutionState.return_value.toString.return_value = "BREAKPOINT"
+        bridge._get_or_create_emulator.return_value = (emu, MagicMock(), "x:main")
+        bridge._read_register_int.return_value = 0
+        return bridge
+
+    def test_absurd_max_steps_is_clamped(self, stub_ghidra_task_module) -> None:
+        result = GhidraBridge.emulate_function(
+            self._emulating_bridge(), "x", "main", max_steps=10**15
+        )
+        assert result["max_steps"] == _MAX_EMULATION_STEPS
+
+    def test_reasonable_max_steps_is_left_alone(self, stub_ghidra_task_module) -> None:
+        result = GhidraBridge.emulate_function(
+            self._emulating_bridge(), "x", "main", max_steps=5000
+        )
+        assert result["max_steps"] == 5000
