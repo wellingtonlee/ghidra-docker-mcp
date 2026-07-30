@@ -15,6 +15,7 @@ import json
 import pytest
 from mcp import Client
 
+from ghidra_mcp.server import _MAX_RESPONSE_ITEMS as MAX_RESPONSE_ITEMS
 from ghidra_mcp.tool_registry import TOOL_REGISTRY
 
 pytestmark = pytest.mark.anyio
@@ -657,3 +658,191 @@ class TestResources:
     async def test_script_mode_registers_no_resources(self, script_client):
         client, _ = script_client
         assert (await client.list_resources()).resources == []
+
+
+class TestResponseSizeBounds:
+    """The list/search tools bound their response size in the input schema.
+
+    `list_functions`, `list_strings` and `search_instructions` walk the whole
+    program whatever limit they are given and use it only to decide what to
+    collect, so an enormous limit is a response-size problem: the whole list of
+    dicts gets built, held and serialised. The bound is expressed as a schema
+    constraint rather than a clamp so that a model reads it out of `tools/list`
+    and an out-of-range request fails naming the field, instead of quietly
+    returning something other than what was asked for.
+
+    It lives at the tool boundary on purpose. `search_strings` and the four
+    `ghidra://` resources call the bridge with `limit=999999` to mean
+    "everything", so a clamp inside the bridge would truncate them — the last
+    tests here are what keeps that true.
+    """
+
+    # (tool, parameter) pairs carrying the ceiling.
+    BOUNDED = [
+        ("list_functions", "limit"),
+        ("list_strings", "limit"),
+        ("search_instructions", "max_results"),
+    ]
+
+    async def _schema_for(self, client, tool_name):
+        tool = next(t for t in (await client.list_tools()).tools if t.name == tool_name)
+        return tool.input_schema["properties"]
+
+    @pytest.mark.parametrize("tool,param", BOUNDED)
+    async def test_bound_is_advertised_in_the_input_schema(self, full_client, tool, param):
+        """The point of a schema constraint over a clamp: the client can see it."""
+        client, _ = full_client
+        spec = (await self._schema_for(client, tool))[param]
+        assert spec["minimum"] == 1
+        assert spec["maximum"] == MAX_RESPONSE_ITEMS
+
+    @pytest.mark.parametrize("tool,param", BOUNDED)
+    async def test_description_states_the_range_too(self, full_client, tool, param):
+        """For clients that read prose but not JSON-Schema keywords."""
+        client, _ = full_client
+        spec = (await self._schema_for(client, tool))[param]
+        assert f"1-{MAX_RESPONSE_ITEMS}" in spec["description"]
+
+    @pytest.mark.parametrize("tool", ["list_functions", "list_strings"])
+    async def test_offset_has_a_floor_but_no_ceiling(self, full_client, tool):
+        """A large offset skips past the end and allocates nothing."""
+        client, _ = full_client
+        spec = (await self._schema_for(client, tool))["offset"]
+        assert spec["minimum"] == 0
+        assert "maximum" not in spec
+
+    @pytest.mark.parametrize(
+        "tool,args",
+        [
+            ("list_functions", {"binary_name": "test.elf", "limit": MAX_RESPONSE_ITEMS + 1}),
+            ("list_functions", {"binary_name": "test.elf", "limit": 10**9}),
+            ("list_strings", {"binary_name": "test.elf", "limit": MAX_RESPONSE_ITEMS + 1}),
+            (
+                "search_instructions",
+                {
+                    "binary_name": "test.elf",
+                    "mnemonic_pattern": "mov",
+                    "max_results": MAX_RESPONSE_ITEMS + 1,
+                },
+            ),
+        ],
+    )
+    async def test_over_the_ceiling_is_an_error_naming_the_field(
+        self, full_client, tool, args
+    ):
+        client, bridge = full_client
+        bridge.import_binary("/tmp/test.elf")
+        result = await client.call_tool(tool, args)
+        assert result.is_error is True
+        message = result.content[0].text
+        field = "max_results" if tool == "search_instructions" else "limit"
+        assert field in message
+        assert str(MAX_RESPONSE_ITEMS) in message
+
+    @pytest.mark.parametrize("limit", [0, -1])
+    async def test_a_useless_limit_is_refused(self, full_client, limit):
+        """limit <= 0 collects nothing while still walking the whole program."""
+        client, bridge = full_client
+        bridge.import_binary("/tmp/test.elf")
+        result = await client.call_tool(
+            "list_functions", {"binary_name": "test.elf", "limit": limit}
+        )
+        assert result.is_error is True
+        assert "limit" in result.content[0].text
+
+    async def test_a_negative_offset_is_refused(self, full_client):
+        """The bridge silently ignored it and returned the first page instead."""
+        client, bridge = full_client
+        bridge.import_binary("/tmp/test.elf")
+        result = await client.call_tool(
+            "list_functions", {"binary_name": "test.elf", "offset": -1}
+        )
+        assert result.is_error is True
+        assert "offset" in result.content[0].text
+
+    async def test_the_ceiling_itself_is_accepted(self, full_client):
+        """The bound must be inclusive; an off-by-one here would be invisible."""
+        client, bridge = full_client
+        bridge.import_binary("/tmp/test.elf")
+        result = await client.call_tool(
+            "list_functions", {"binary_name": "test.elf", "limit": MAX_RESPONSE_ITEMS}
+        )
+        assert result.is_error is False
+        assert result.structured_content["total"] == 3
+
+    async def test_ordinary_pagination_is_unaffected(self, full_client):
+        """Values a real client sends must behave exactly as before."""
+        client, bridge = full_client
+        bridge.import_binary("/tmp/test.elf")
+        result = await client.call_tool(
+            "list_functions", {"binary_name": "test.elf", "offset": 1, "limit": 2}
+        )
+        assert result.is_error is False
+        content = result.structured_content
+        assert len(content["functions"]) == 2
+        assert content["total"] == 3
+        assert content["offset"] == 1
+
+    async def test_defaults_still_apply_when_omitted(self, full_client):
+        client, bridge = full_client
+        bridge.import_binary("/tmp/test.elf")
+        result = await client.call_tool("list_functions", {"binary_name": "test.elf"})
+        assert result.is_error is False
+        assert result.structured_content["limit"] == 100
+
+    async def test_code_mode_execute_enforces_the_same_bound(self, code_client):
+        """_dispatch routes through the tool boundary, so validation applies there."""
+        client, bridge = code_client
+        bridge.import_binary("/tmp/test.elf")
+        result = await client.call_tool(
+            "execute",
+            {
+                "method": "list_functions",
+                "params": {"binary_name": "test.elf", "limit": MAX_RESPONSE_ITEMS + 1},
+            },
+        )
+        assert result.is_error is True
+        assert "limit" in result.content[0].text
+
+    async def test_code_mode_execute_still_works_in_range(self, code_client):
+        client, bridge = code_client
+        bridge.import_binary("/tmp/test.elf")
+        result = await client.call_tool(
+            "execute", {"method": "list_functions", "params": {"binary_name": "test.elf"}}
+        )
+        assert result.is_error is False
+        assert json.loads(result.content[0].text)["total"] == 3
+
+    @pytest.mark.parametrize(
+        "uri,expected_total",
+        [
+            ("ghidra://binary/test.elf/functions", 3),
+            ("ghidra://binary/test.elf/strings", 2),
+        ],
+    )
+    async def test_resources_still_ask_for_everything(
+        self, full_client, uri, expected_total
+    ):
+        """A resource silently truncating would be the regression to fear.
+
+        The resources call the bridge directly with limit=999999, bypassing the
+        tool schema entirely — asserted rather than assumed, since the whole
+        design rests on it.
+        """
+        client, bridge = full_client
+        bridge.import_binary("/tmp/test.elf")
+        payload = json.loads((await client.read_resource(uri)).contents[0].text)
+        assert payload["limit"] == 999999
+        assert payload["limit"] > MAX_RESPONSE_ITEMS
+        assert payload["total"] == expected_total
+
+    async def test_search_strings_still_scans_everything(self, full_client):
+        """The other internal caller: it asks list_strings for limit=999999."""
+        client, bridge = full_client
+        bridge.import_binary("/tmp/test.elf")
+        result = await client.call_tool(
+            "search_strings", {"binary_name": "test.elf", "pattern": ""}
+        )
+        assert result.is_error is False
+        # No limit parameter exists on this tool, so nothing to bound.
+        assert "limit" not in (await self._schema_for(client, "search_strings"))

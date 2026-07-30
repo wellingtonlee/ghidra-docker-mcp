@@ -71,6 +71,29 @@ _ARBITRARY_CODE = ToolAnnotations(
     read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True
 )
 
+# ── Response-size ceiling ────────────────────────────────────────
+# `list_functions`, `list_strings` and `search_instructions` iterate the whole
+# program regardless of the limit they are given and use it only to decide what
+# to collect. So an enormous limit is a response-size and memory problem rather
+# than a stall: the result is a list of dicts that all has to be built, held and
+# serialised into one tool result.
+#
+# Declared in the schema (ge/le, which pydantic emits as minimum/maximum) rather
+# than clamped, for two reasons: the model sees the bound in `tools/list` and so
+# does not ask for 10^9 in the first place, and an out-of-range request fails
+# with a validation error naming the field instead of silently returning
+# something other than what was asked for.
+#
+# The bound belongs here, at the tool boundary, and NOT in the bridge: internal
+# callers pass `limit=999999` to mean "everything" — `search_strings` and all
+# four `ghidra://` resources — and clamping the bridge method would silently
+# truncate every one of them.
+#
+# Same value as the bridge's `_MAX_SEARCH_RESULTS`, deliberately as a separate
+# constant: that one bounds a loop (`search_bytes` calls findBytes once per
+# match), this one bounds a response.
+_MAX_RESPONSE_ITEMS = 10_000
+
 # ── Reusable parameter annotations ───────────────────────────────
 # `Args:` docstring blocks do not reach the JSON schema — descriptions must be
 # declared with Field() or clients see bare, undocumented parameters.
@@ -82,8 +105,23 @@ NameOrAddr = Annotated[
 SessionRef = Annotated[
     str, Field(description="Function name or hex address identifying the emulator session.")
 ]
-Offset = Annotated[int, Field(description="Number of results to skip (for pagination).")]
-Limit = Annotated[int, Field(description="Maximum number of results to return.")]
+# ge=0: a negative offset is meaningless and the bridge silently ignores it
+# (`if idx < offset` never fires), returning the first page instead of failing.
+# No upper bound — a large offset skips past the end and allocates nothing.
+Offset = Annotated[
+    int, Field(description="Number of results to skip (for pagination).", ge=0)
+]
+# Bounded for both tools that use this alias, list_functions and list_strings,
+# which is the whole intended blast radius. ge=1 because a limit of 0 or less
+# collects nothing while still walking the entire program.
+Limit = Annotated[
+    int,
+    Field(
+        description=f"Maximum number of results to return (1-{_MAX_RESPONSE_ITEMS}).",
+        ge=1,
+        le=_MAX_RESPONSE_ITEMS,
+    ),
+]
 Analyze = Annotated[
     bool, Field(description="Whether to run Ghidra auto-analysis after import.")
 ]
@@ -734,7 +772,17 @@ def _register_full_mode_tools(mcp: MCPServer[None], bridge: GhidraBridge) -> Non
         operand_pattern: Annotated[
             str | None, Field(description="Regex to match operand text.")
         ] = None,
-        max_results: Annotated[int, Field(description="Maximum matches to return.")] = 100,
+        # Same ceiling as the list_* limits and for the same reason: this loop
+        # walks every instruction in the program either way, and `total` still
+        # reports the full count, so max_results only sizes the response.
+        max_results: Annotated[
+            int,
+            Field(
+                description=f"Maximum matches to return (1-{_MAX_RESPONSE_ITEMS}).",
+                ge=1,
+                le=_MAX_RESPONSE_ITEMS,
+            ),
+        ] = 100,
     ) -> dict[str, Any]:
         """Search disassembly for instructions matching a regex pattern."""
         return bridge.search_instructions(
