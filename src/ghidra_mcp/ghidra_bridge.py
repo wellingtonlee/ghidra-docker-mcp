@@ -172,6 +172,19 @@ _SCAN_DEADLINE_SECONDS = 10.0
 _MAX_EMULATION_STEPS = 10_000_000
 # Shared by get_memory_bytes' size and emulate_step's read_memory[].size.
 _MAX_MEMORY_READ_BYTES = 4096
+# Ceiling for search_bytes' max_results — 200x its default of 50. That loop calls
+# findBytes once per match, so max_results is what bounds it: a one-byte pattern
+# over a large zero-filled region otherwise scans for as long as the client asks.
+#
+# Deliberately NOT shared with search_instructions' max_results or the list_*
+# limits. Those iterate the whole program regardless and use the limit only to
+# decide what to collect, so capping them would change results without bounding
+# any loop — and internal callers (search_strings, the resources) pass 999999 on
+# purpose.
+_MAX_SEARCH_RESULTS = 10_000
+# Ceiling on how many registers or memory regions one emulate_step call may ask
+# for. Each is bounded on its own, but the list length multiplies them.
+_MAX_EMULATE_STEP_READS = 1000
 
 # The structural check below walks CPython's own parse tree rather than scanning
 # the pattern text, so it cannot be fooled by escaping or nesting. `re._parser`
@@ -1291,7 +1304,16 @@ class GhidraBridge:
     def search_bytes(
         self, binary_name: str, hex_pattern: str, max_results: int = 50
     ) -> list[dict[str, Any]]:
-        """Search for a byte pattern (hex string, '??' for wildcards)."""
+        """Search for a byte pattern (hex string, '??' for wildcards).
+
+        At most _MAX_SEARCH_RESULTS matches are returned; a truncated search says
+        so in the log rather than changing the response shape.
+        """
+        # Unlike search_instructions, this loop's continuation condition IS
+        # max_results — findBytes runs once per match — so an unclamped value is
+        # an unbounded loop holding the bridge lock.
+        requested = max_results
+        max_results = min(max_results, _MAX_SEARCH_RESULTS)
         program = self.get_program(binary_name)
         memory = program.getMemory()
 
@@ -1341,6 +1363,17 @@ class GhidraBridge:
             next_addr = addr.add(1)
             addr = memory.findBytes(
                 next_addr, search_bytes_j, mask_bytes_j, True, monitor
+            )
+
+        # `addr` still holds the next match when the loop stopped on the limit, so
+        # this fires only when the ceiling actually cut real results short — not
+        # when a caller's own smaller max_results did what it was asked to do.
+        if addr is not None and len(results) >= max_results and requested > max_results:
+            logger.warning(
+                "search_bytes for pattern '%s' in '%s' stopped at the %d-match "
+                "ceiling (%d requested) and more matches exist; narrow the pattern "
+                "to see the rest",
+                hex_pattern, binary_name, max_results, requested,
             )
 
         return results
@@ -2024,6 +2057,22 @@ class GhidraBridge:
         # the same emulator, so a separate limit for single-stepping would be a
         # knob with no distinct meaning.
         count = min(count, _MAX_EMULATION_STEPS)
+        # The per-item costs are bounded (a register read is trivial, a region read
+        # is capped at _MAX_MEMORY_READ_BYTES) but the list lengths multiply them,
+        # so a small request could otherwise ask for ~100k regions of 4 KB each.
+        # Both ceilings are far above any real architecture or inspection.
+        if read_registers and len(read_registers) > _MAX_EMULATE_STEP_READS:
+            logger.warning(
+                "emulate_step read only the first %d of %d requested registers",
+                _MAX_EMULATE_STEP_READS, len(read_registers),
+            )
+            read_registers = read_registers[:_MAX_EMULATE_STEP_READS]
+        if read_memory and len(read_memory) > _MAX_EMULATE_STEP_READS:
+            logger.warning(
+                "emulate_step read only the first %d of %d requested memory regions",
+                _MAX_EMULATE_STEP_READS, len(read_memory),
+            )
+            read_memory = read_memory[:_MAX_EMULATE_STEP_READS]
         self._ensure_started()
         from ghidra.util.task import ConsoleTaskMonitor
 

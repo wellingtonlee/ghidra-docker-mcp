@@ -27,9 +27,11 @@ import pytest
 
 import ghidra_mcp.ghidra_bridge as bridge_module
 from ghidra_mcp.ghidra_bridge import (
+    _MAX_EMULATE_STEP_READS,
     _MAX_EMULATION_STEPS,
     _MAX_MEMORY_READ_BYTES,
     _MAX_PATTERN_LENGTH,
+    _MAX_SEARCH_RESULTS,
     _MAX_SUBJECT_LENGTH,
     _MAX_TOTAL_SCAN_BYTES,
     _REGEX_ANALYZER_AVAILABLE,
@@ -471,6 +473,108 @@ def stub_ghidra_task_module(monkeypatch):
     )
 
 
+class TestSearchBytesClamp:
+    """search_bytes' max_results IS its loop's continuation condition.
+
+    findBytes runs once per match, so unlike search_instructions (which walks the
+    whole program regardless and only gates what it collects) this parameter
+    decides how long the loop holds the bridge lock. A one-byte pattern over a
+    large zero-filled region is the worst case.
+    """
+
+    @staticmethod
+    def _searching_bridge(match_count: int) -> tuple[MagicMock, MagicMock]:
+        """A bridge whose memory yields `match_count` matches, then no more.
+
+        findBytes returning a fresh address every call is what an endlessly
+        repeating pattern looks like, so the only thing that can stop the loop is
+        the clamp.
+        """
+        bridge = MagicMock()
+        memory = MagicMock()
+        remaining = iter(range(match_count))
+
+        def find_bytes(*_args: object) -> MagicMock | None:
+            if next(remaining, None) is None:
+                return None
+            return MagicMock()
+
+        memory.findBytes.side_effect = find_bytes
+        bridge.get_program.return_value.getMemory.return_value = memory
+        return bridge, memory
+
+    def test_absurd_max_results_is_clamped_at_the_loop(
+        self, stub_ghidra_task_module, monkeypatch
+    ) -> None:
+        """Asserts on findBytes calls, not on the returned list.
+
+        A clamp applied only to the returned slice would leave the loop running
+        for as long as the client asked and still pass a length assertion, so the
+        call count is the assertion that matters.
+        """
+        monkeypatch.setattr(bridge_module, "_MAX_SEARCH_RESULTS", 5)
+        bridge, memory = self._searching_bridge(match_count=10_000)
+        results = GhidraBridge.search_bytes(bridge, "x", "00", max_results=10**9)
+        assert len(results) == 5
+        # One findBytes before the loop plus one per iteration.
+        assert memory.findBytes.call_count == 6, "the clamp did not reach the loop"
+
+    def test_truncation_is_logged_with_the_ceiling(
+        self, stub_ghidra_task_module, monkeypatch, caplog
+    ) -> None:
+        monkeypatch.setattr(bridge_module, "_MAX_SEARCH_RESULTS", 5)
+        bridge, _ = self._searching_bridge(match_count=10_000)
+        GhidraBridge.search_bytes(bridge, "x", "4D5A", max_results=10**9)
+        assert "4D5A" in caplog.text, "the log must name the pattern"
+        assert "5" in caplog.text and "ceiling" in caplog.text
+        assert "1000000000" in caplog.text, "the log must name what was requested"
+
+    def test_a_callers_own_smaller_limit_is_not_a_warning(
+        self, stub_ghidra_task_module, caplog
+    ) -> None:
+        """Truncating at the caller's own max_results is doing as asked.
+
+        Warning there would fire on every default-argument call, which is noise.
+        """
+        bridge, _ = self._searching_bridge(match_count=100)
+        results = GhidraBridge.search_bytes(bridge, "x", "00", max_results=10)
+        assert len(results) == 10
+        assert caplog.text == ""
+
+    def test_no_warning_when_the_ceiling_did_not_bite(
+        self, stub_ghidra_task_module, monkeypatch, caplog
+    ) -> None:
+        """Asking for more than the ceiling is harmless if the matches run out."""
+        monkeypatch.setattr(bridge_module, "_MAX_SEARCH_RESULTS", 5)
+        bridge, _ = self._searching_bridge(match_count=3)
+        assert len(GhidraBridge.search_bytes(bridge, "x", "00", max_results=10**9)) == 3
+        assert caplog.text == ""
+
+    def test_a_legitimate_search_is_untouched(self, stub_ghidra_task_module, caplog) -> None:
+        bridge, memory = self._searching_bridge(match_count=42)
+        results = GhidraBridge.search_bytes(bridge, "x", "4D5A", max_results=50)
+        assert len(results) == 42, "every real match must still be returned"
+        assert caplog.text == ""
+
+    def test_ceiling_is_generous(self) -> None:
+        """200x the default of 50: a response this long is unusable to a model."""
+        assert _MAX_SEARCH_RESULTS >= 10_000
+
+    def test_ceiling_is_not_shared_with_collection_limits(self) -> None:
+        """list_strings is called internally with limit=999999 and must stay that way.
+
+        Those limits gate collection rather than a loop, so clamping them would
+        change results without bounding anything; this pins that they were left
+        alone deliberately rather than overlooked.
+        """
+        import inspect
+
+        for method in (GhidraBridge.list_strings, GhidraBridge.list_functions,
+                       GhidraBridge.search_instructions):
+            source = inspect.getsource(method.__wrapped__)
+            assert "_MAX_SEARCH_RESULTS" not in source
+
+
 class TestEmulationStepClamp:
     """Both emulator entry points bound a loop with a client-supplied count.
 
@@ -566,6 +670,37 @@ class TestEmulationStepClamp:
             bridge, "x", "main", read_memory=[{"address": "0x1000", "size": 32}]
         )
         assert emu.readMemory.call_args[0][1] == 32
+
+    def test_too_many_memory_regions_are_capped(self, stub_ghidra_task_module, caplog) -> None:
+        """The last unbounded multiplier: each region is capped, the count was not."""
+        bridge, emu = self._stepping_bridge()
+        regions = [{"address": "0x1000", "size": 16}] * (_MAX_EMULATE_STEP_READS + 50)
+        result = GhidraBridge.emulate_step(bridge, "x", "main", read_memory=regions)
+        assert len(result["memory"]) == _MAX_EMULATE_STEP_READS
+        assert emu.readMemory.call_count == _MAX_EMULATE_STEP_READS
+        assert "memory regions" in caplog.text
+
+    def test_too_many_registers_are_capped(self, stub_ghidra_task_module, caplog) -> None:
+        bridge, _ = self._stepping_bridge()
+        names = [f"R{i}" for i in range(_MAX_EMULATE_STEP_READS + 50)]
+        result = GhidraBridge.emulate_step(bridge, "x", "main", read_registers=names)
+        assert len(result["registers"]) == _MAX_EMULATE_STEP_READS
+        assert "registers" in caplog.text
+
+    def test_realistic_read_lists_are_untouched(self, stub_ghidra_task_module, caplog) -> None:
+        """No real architecture has anything like this many registers."""
+        bridge, emu = self._stepping_bridge()
+        result = GhidraBridge.emulate_step(
+            bridge, "x", "main",
+            read_registers=["RAX", "RBX", "RCX"],
+            read_memory=[{"address": "0x1000", "size": 16}] * 8,
+        )
+        assert len(result["registers"]) == 3
+        assert len(result["memory"]) == 8
+        assert caplog.text == ""
+
+    def test_read_ceiling_is_generous(self) -> None:
+        assert _MAX_EMULATE_STEP_READS >= 100
 
     def test_memory_read_ceiling_matches_get_memory_bytes(self) -> None:
         """One constant for both paths, so they cannot drift apart."""
