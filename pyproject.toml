@@ -4,26 +4,31 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ghidra-mcp"
-version = "0.1.0"
+version = "0.3.0"
 description = "Ghidra MCP server for binary analysis and malware reverse engineering"
 license = "MIT"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "mcp>=1.9",
+    "mcp>=2.0,<3",
+    "pydantic>=2.12",
     "pyghidra>=3.0.2",
 ]
 
 [project.optional-dependencies]
-sse = ["uvicorn>=0.30"]
+# mcp>=2.0 bundles uvicorn/starlette/sse-starlette, so HTTP transports need no
+# extra. Kept as an empty alias so existing `pip install -e ".[sse]"` docs work.
+sse = []
+http = []
 dev = [
     "pytest>=8.0",
-    "pytest-asyncio>=0.24",
+    # anyio's pytest plugin, not pytest-asyncio: it runs async fixture setup and
+    # teardown in the same task, which the SDK's in-memory Client requires.
+    "anyio>=4.9",
 ]
 
 [project.scripts]
 ghidra-mcp = "ghidra_mcp.__main__:main"
 
 [tool.pytest.ini_options]
-asyncio_mode = "auto"
 testpaths = ["tests"]

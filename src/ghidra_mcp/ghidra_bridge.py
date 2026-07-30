@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
+import inspect
 import logging
 import math
 import os
 import subprocess
 import sys
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -123,10 +127,79 @@ def _serialize_result(obj: Any, depth: int = 0, max_depth: int = 3) -> Any:
     return str(obj)
 
 
+def _synchronized(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap a bridge method so it runs while holding ``self._lock``."""
+
+    @functools.wraps(method)
+    def wrapper(self: GhidraBridge, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+# Deliberately NOT serialized. `execute_script` execs arbitrary user code with
+# `bridge` in scope, so holding the lock across it deadlocks the whole server the
+# moment that code calls a bridge method from a thread and joins it — the child
+# blocks on a lock its parent holds, the parent blocks on the join, and there is
+# no timeout anywhere on the path. It also hangs `close()`, so shutdown needs
+# SIGKILL. Reproduced with a plain ThreadPoolExecutor, which is exactly what an
+# LLM writes when asked to parallelise analysis.
+#
+# The individual bridge calls a script makes are still guarded, since those are
+# public methods. What is given up is whole-script atomicity, which script mode
+# never really had: it hands user code the raw Program object and lets it mutate
+# Ghidra state directly, with no lock involvement at all.
+_UNSYNCHRONIZED = frozenset({"execute_script"})
+
+
+def _synchronize_public_methods(cls: type) -> type:
+    """Class decorator: guard every public method with the instance lock.
+
+    Applied to the class rather than to each method so that methods added
+    later are serialized automatically and none can be forgotten.
+    Private helpers are left unwrapped — they are only ever reached from a
+    public method that already holds the lock. See _UNSYNCHRONIZED for the
+    one deliberate exception.
+    """
+    for name, attr in list(vars(cls).items()):
+        if name.startswith("_") or name in _UNSYNCHRONIZED:
+            continue
+        if inspect.isfunction(attr):
+            setattr(cls, name, _synchronized(attr))
+    return cls
+
+
+@_synchronize_public_methods
 class GhidraBridge:
     """Manages Ghidra project, programs, and decompiler instances via PyGhidra."""
 
     def __init__(self, project_dir: str, project_name: str) -> None:
+        # Serializes ALL access to this bridge. The MCP SDK runs synchronous
+        # tool handlers on worker threads (and server.py additionally offloads
+        # some calls with anyio.to_thread.run_sync), so several tool calls can
+        # enter the bridge at once. Nothing underneath is thread-safe: the
+        # _programs/_decompilers/_emulators caches are plain dicts, lazy JVM and
+        # project startup (_ensure_started) must not run twice, Ghidra Program
+        # objects cannot be modified concurrently, and the project itself is a
+        # single-writer resource.
+        #
+        # Every public method is wrapped by @_synchronize_public_methods, so
+        # exactly one bridge call runs at a time. The lock must be an RLock:
+        # public methods routinely call other public methods (import_binary ->
+        # get_binary_info -> get_program, close -> disconnect_server, and
+        # execute_script hands `bridge` to user code), which a plain Lock would
+        # self-deadlock on.
+        #
+        # Tradeoff: a long call blocks every other tool call for its full
+        # duration, and that duration is UNBOUNDED. `self._project.analyze()`
+        # gets no timeout, and GHIDRA_ANALYSIS_TIMEOUT_SECONDS does not apply to
+        # it — despite the name it is only the per-function decompiler timeout
+        # (see decompile_function). Accepted anyway: Ghidra cannot analyze
+        # concurrently, so the alternative is corruption rather than parallelism.
+        # `execute_script` is exempt; see _UNSYNCHRONIZED above.
+        self._lock = threading.RLock()
+
         self.project_dir = Path(project_dir).resolve()
         self.project_name = project_name
         self._project: Any = None
@@ -1385,7 +1458,6 @@ class GhidraBridge:
             for name, d in nodes.items()
         ]
         # Fill in addresses from program
-        fm = program.getFunctionManager()
         for node in node_list:
             resolved = self._resolve_function(program, node["name"])
             if resolved:
@@ -1450,18 +1522,37 @@ class GhidraBridge:
         stack_addr = 0x7FFF0000
         emu.writeRegister(sp_reg, stack_addr)
 
-        # Place arguments using calling convention metadata
+        # Place arguments using calling convention metadata.
+        #
+        # zip() stops at the shorter sequence, so a count mismatch silently drops
+        # arguments (or leaves parameters holding whatever the emulator had). We
+        # do NOT reject a mismatch: Ghidra's detected parameter count is often
+        # wrong on stripped binaries, and refusing would block legitimate
+        # emulation. Instead the result reports what was actually placed, so the
+        # caller cannot mistake a partial setup for a faithful one.
+        args_placed = 0
+        arg_warning: str | None = None
         if args:
             params = func.getParameters()
+            if len(args) != len(params):
+                arg_warning = (
+                    f"{len(args)} argument(s) supplied but Ghidra detected {len(params)} "
+                    f"parameter(s) for {func.getName()}; only {min(len(args), len(params))} "
+                    "placed. Any unplaced parameter keeps whatever value the emulator "
+                    "already had, so treat the result with suspicion."
+                )
+                logger.warning("emulate_function: %s", arg_warning)
             for param, val in zip(params, args):
                 storage = param.getVariableStorage()
                 if storage.isRegisterStorage():
                     emu.writeRegister(storage.getRegister(), val)
+                    args_placed += 1
                 elif storage.isStackStorage():
                     offset = storage.getStackOffset()
                     addr = default_space.getAddress(stack_addr + offset)
                     data = val.to_bytes(8, byteorder="little", signed=(val < 0))
                     emu.writeMemory(addr, self._java_byte_array(list(data)))
+                    args_placed += 1
 
         # Set sentinel return address and breakpoint
         sentinel = 0xDEADBEEF
@@ -1510,6 +1601,9 @@ class GhidraBridge:
             "function": func.getName(),
             "entry_address": str(entry),
             "args_provided": args or [],
+            # What the caller sent vs what reached the emulator; see above.
+            "args_placed": args_placed,
+            "arg_warning": arg_warning,
             "return_value": return_value,
             "steps_executed": steps,
             "max_steps": max_steps,

@@ -1,19 +1,63 @@
+# Shared configuration for both the stdio and HTTP services.
+x-ghidra-mcp: &ghidra-mcp
+  build: .
+  # Uncomment to force x86_64 emulation on Apple Silicon (slower but avoids arm64 issues):
+  # platform: linux/amd64
+  volumes:
+    - ./binaries:/home/ghidra/binaries:ro
+    - ghidra-projects:/home/ghidra/projects
+  deploy:
+    resources:
+      limits:
+        memory: 4g
+  environment:
+    - GHIDRA_ANALYSIS_TIMEOUT_SECONDS=300
+    - GHIDRA_MAX_HEAP=2g
+
 services:
+  # Default: stdio transport, no published ports.
   ghidra-mcp:
-    build: .
-    # Uncomment to force x86_64 emulation on Apple Silicon (slower but avoids arm64 issues):
-    # platform: linux/amd64
+    <<: *ghidra-mcp
     stdin_open: true
-    volumes:
-      - ./binaries:/home/ghidra/binaries:ro
-      - ghidra-projects:/home/ghidra/projects
-    deploy:
-      resources:
-        limits:
-          memory: 4g
+
+  # Opt-in HTTP transport: docker compose --profile http up ghidra-mcp-http
+  # The server must bind 0.0.0.0 inside the container for the published port to
+  # reach it, which is why --allow-remote is required (see README.md § Security).
+  # The port is published to host loopback only — do not widen it without putting
+  # an authenticating reverse proxy in front.
+  #
+  # Binding 0.0.0.0 also forfeits the Host/Origin validation the SDK enables
+  # automatically for a loopback bind, so setting GHIDRA_MCP_TOKEN matters more
+  # here than it does locally.
+  ghidra-mcp-http:
+    <<: *ghidra-mcp
+    profiles:
+      - http
     environment:
       - GHIDRA_ANALYSIS_TIMEOUT_SECONDS=300
       - GHIDRA_MAX_HEAP=2g
+      # Inherited from the host, and absent from the container when unset. Do NOT
+      # write `GHIDRA_MCP_TOKEN=${GHIDRA_MCP_TOKEN:-}`: that injects an empty
+      # string, which the server treats as a misconfiguration and refuses to start.
+      - GHIDRA_MCP_TOKEN
+    ports:
+      - "127.0.0.1:8080:8080"
+    command:
+      - --transport
+      - streamable-http
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --allow-remote
+      # Restores the Host/Origin validation the SDK would have enabled for a
+      # loopback bind. These are the Host headers a client on the Docker host
+      # sends, given the port is published as 127.0.0.1:8080. Add an entry if you
+      # reach the container under another name; a Host that is not listed gets 421.
+      - --allowed-host
+      - 127.0.0.1:8080
+      - --allowed-host
+      - localhost:8080
 
 volumes:
   ghidra-projects:

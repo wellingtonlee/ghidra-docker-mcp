@@ -574,6 +574,11 @@ class TestEmulationTools:
         result = bridge.emulate_function("test.elf", "main", args=[1])
         expected_keys = {
             "session_key", "function", "entry_address", "args_provided",
+            # args_placed/arg_warning distinguish what the caller sent from what
+            # actually reached the emulator: Ghidra's detected parameter count is
+            # often wrong, and the old response echoed args_provided alone, making
+            # a partially-applied call look faithful.
+            "args_placed", "arg_warning",
             "return_value", "steps_executed", "max_steps", "hit_breakpoint",
             "timed_out", "final_pc", "final_sp",
         }

@@ -6,12 +6,13 @@ A [Ghidra](https://ghidra-sre.org/) headless server exposed via the [Model Conte
 
 - **32 MCP tools** for binary analysis: decompilation, function listing, string search, cross-references, byte pattern search, malware-focused analysis, advanced RE tools (CFG, call graphs, instruction search), and emulation
 - **3 emulation tools** — emulate functions with automatic calling convention handling, single-step through code, read registers and memory
-- **5 MCP resources** for browsing binary metadata, functions, strings, and imports
+- **5 MCP resources** for browsing binary metadata, functions, strings, and imports (one static list plus four `{name}`-templated)
+- **3 MCP prompts** — ready-made triage, function-explanation, and network-IOC workflows
 - **Multi-binary support** — analyze multiple binaries simultaneously in a single Ghidra project
 - **Malware analysis tools** — entropy analysis (packing detection), suspicious API categorization, section anomaly detection
 - **Code Mode** — token-saving operating mode that exposes only 2 tools (`search` + `execute`) instead of all 32, for LLM-efficient usage
 - **Ghidra Server** — connect to a shared Ghidra server for collaborative reverse engineering with checkout/checkin workflow
-- **SSE transport** — run as an HTTP server with `--transport sse` for network-accessible deployments
+- **Streamable HTTP transport** — run as an HTTP server with `--transport streamable-http` for network-accessible deployments (SSE remains available but is deprecated by the MCP specification)
 - **Docker or local** — runs in an isolated container or directly on your machine via stdio transport
 - **PyGhidra 3.0** — direct Ghidra Java API access via in-process JVM (no Ghidra scripts needed)
 
@@ -31,6 +32,55 @@ docker compose run --rm -i ghidra-mcp --mode code
 ```
 
 See [Client Configuration](#client-configuration) for setup with Claude Desktop, Claude Code, OpenCode, and Continue.dev.
+
+#### HTTP transport (opt-in)
+
+The default service speaks stdio. To serve Streamable HTTP instead, use the `http` compose profile:
+
+```bash
+# Start the HTTP server (published on 127.0.0.1:8080 of the host)
+docker compose --profile http up ghidra-mcp-http
+
+# Stop it
+docker compose --profile http down
+```
+
+The MCP endpoint is then `http://127.0.0.1:8080/mcp`.
+
+Without `--profile http` nothing changes: `docker compose up` and
+`docker compose run --rm -i ghidra-mcp` keep using stdio with no published ports.
+
+Two things about this setup are deliberate:
+
+- **The container binds `0.0.0.0`.** A published port can only reach a process listening on
+  the container's external interface, so `ghidra-mcp-http` runs with
+  `--host 0.0.0.0 --allow-remote`. That is required for a containerised HTTP server, not a
+  misconfiguration — the guard described under [Security](#security) exists to stop
+  *accidental* network exposure, and here the exposure is bounded by the port publishing
+  instead.
+- **The port is published to loopback only.** `127.0.0.1:8080:8080` in `docker-compose.yml`
+  means only the Docker host can connect, which is what keeps the container's wildcard bind
+  from being world-reachable. If you change it to `8080:8080` or `0.0.0.0:8080:8080`, the
+  server (unauthenticated unless you set `GHIDRA_MCP_TOKEN`) becomes reachable by anyone who
+  can route to the host — including `import_binary`, which reads any path the container can
+  see. Put an authenticating reverse proxy in front before doing that; see
+  [Security](#security).
+- **Set `GHIDRA_MCP_TOKEN` for this profile.** The `ghidra-mcp-http` service inherits it from
+  your shell, so exporting it before `docker compose --profile http up` is enough; clients
+  then send `Authorization: Bearer $GHIDRA_MCP_TOKEN`. Without a token, the loopback port
+  publishing is the only barrier left.
+- **Host/Origin validation is restored explicitly.** Binding `0.0.0.0` would otherwise turn
+  off the checks the SDK enables automatically for a loopback bind, so the service passes
+  `--allowed-host 127.0.0.1:8080 --allowed-host localhost:8080`. If you reach the container
+  under a different name, add a matching entry — an unlisted `Host` gets `421`.
+
+Mode flags still work; append them to the service command in `docker-compose.yml`, or override
+it on the command line:
+
+```bash
+docker compose --profile http run --rm --service-ports ghidra-mcp-http \
+  --transport streamable-http --host 0.0.0.0 --port 8080 --allow-remote --mode code
+```
 
 #### Apple Silicon
 
@@ -94,12 +144,14 @@ ghidra-mcp --mode code
 ghidra-mcp --project-dir ~/my-projects --project-name my_project
 # Windows: ghidra-mcp --project-dir C:\Users\you\my-projects --project-name my_project
 
-# SSE transport (HTTP server on localhost:8080)
-pip install -e ".[sse]"
-ghidra-mcp --transport sse
+# Streamable HTTP transport (HTTP server on localhost:8080)
+ghidra-mcp --transport streamable-http
 
-# SSE with custom host and port
-ghidra-mcp --transport sse --host 0.0.0.0 --port 3000
+# Custom port
+ghidra-mcp --transport streamable-http --port 3000
+
+# Binding a non-loopback host requires --allow-remote; see Security below
+ghidra-mcp --transport streamable-http --host 0.0.0.0 --port 3000 --allow-remote
 ```
 
 See [Client Configuration](#client-configuration) for setup with Claude Desktop, Claude Code, OpenCode, and Continue.dev.
@@ -269,7 +321,7 @@ The server supports three operating modes, selectable via the `--mode` flag:
 
 | Mode | Flag | Tools Registered | Use Case |
 |------|------|-----------------|----------|
-| **Full** | `--mode full` (default) | All 32 tools + 5 resources | Direct tool access, best for exploration and interactive use |
+| **Full** | `--mode full` (default) | All 32 tools + 5 resources + 3 prompts | Direct tool access, best for exploration and interactive use |
 | **Code** | `--mode code` | 2 tools (`search` + `execute`) | Token-efficient, best for automated pipelines and cost-sensitive usage |
 | **Script** | `--mode script` | 6 tools (`search_api` + `get_class_info` + `execute_script` + binary management) | Direct Ghidra Java API access via live reflection and Python code execution |
 
@@ -421,6 +473,20 @@ emulate_session_destroy(binary_name="malware.exe", name_or_addr="decrypt_string"
 | `ghidra://binary/{name}/strings` | All defined strings |
 | `ghidra://binary/{name}/imports` | All imported symbols |
 
+## MCP Prompts (Full Mode)
+
+Reusable analysis workflows. Each encodes a tool ordering that works well in practice —
+cheap whole-binary signals first, decompilation last and only where those signals point.
+
+| Prompt | Arguments | Description |
+|--------|-----------|-------------|
+| `triage_binary` | `binary_name` | Structured first-pass malware triage: metadata → entropy/sections → suspicious APIs → strings → targeted decompilation |
+| `explain_function` | `binary_name`, `name_or_addr` | Explain one function with its call context, and suggest better names for compiler-generated symbols |
+| `find_network_indicators` | `binary_name` | Hunt C2/network IOCs, including endpoints assembled at runtime rather than stored as plain strings |
+
+In Claude Desktop and Claude Code these appear as slash commands; other clients expose them
+via their own prompt picker.
+
 ## Code Mode
 
 Code Mode is a token-efficient operating mode that replaces all 32 individual tool registrations with just 2 meta-tools: `search` and `execute`. This dramatically reduces the number of tool schemas sent to the LLM on every request, saving tokens and cost while preserving full analytical capability.
@@ -494,8 +560,12 @@ execute(method="list_binaries")
 
 ### Error Handling
 
-- **Unknown method**: Raises `ValueError` with the list of all available method names.
-- **Missing required parameter**: Raises `TypeError` from the underlying Python method call.
+- **Unknown method**: Raises `ValueError` with the list of all available method names. Over
+  MCP this arrives as a tool result with `isError: true` carrying that message, not as a
+  JSON-RPC protocol error — so don't wait for a transport-level fault.
+- **Missing or wrong-typed parameter**: rejected by schema validation at the tool boundary,
+  before the underlying method runs — a pydantic `ValidationError`, the same way full mode
+  validates.
 - **Bridge errors**: `KeyError` (binary not found), `RuntimeError` (decompilation failure), etc. propagate directly with descriptive messages.
 
 ### When to Use Code Mode
@@ -584,9 +654,14 @@ Pre-defined variables in script scope:
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--mode` | `full` | Server mode: `full`, `code`, or `script` |
-| `--transport` | `stdio` | Transport protocol: `stdio` or `sse` |
-| `--host` | `localhost` | Host to bind for SSE transport |
-| `--port` | `8080` | Port to bind for SSE transport |
+| `--transport` | `stdio` | Transport protocol: `stdio`, `streamable-http`, or `sse` (deprecated) |
+| `--host` | `localhost` | Host to bind for HTTP transports |
+| `--port` | `8080` | Port to bind for HTTP transports |
+| `--json-response` | *(off)* | Return single JSON responses instead of streaming (`streamable-http` only) |
+| `--allow-remote` | *(off)* | Permit binding a non-loopback host — see [Security](#security) |
+| `--log-level` | `WARNING` | Logging verbosity, written to stderr — never stdout, which carries the stdio JSON-RPC stream |
+| `--allowed-host` | *(none)* | Host header to accept, repeatable. Enables DNS-rebinding protection — see [Security](#security) |
+| `--allowed-origin` | *(none)* | Origin header to accept, repeatable. Requires `--allowed-host` |
 | `--project-dir` | `./ghidra-projects` | Directory for Ghidra projects |
 | `--project-name` | `mcp_project` | Ghidra project name |
 
@@ -595,8 +670,9 @@ Pre-defined variables in script scope:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GHIDRA_INSTALL_DIR` | *(auto-detect)* | Path to Ghidra installation directory (required if PyGhidra auto-detection fails) |
-| `GHIDRA_ANALYSIS_TIMEOUT_SECONDS` | `300` | Analysis timeout per binary |
+| `GHIDRA_ANALYSIS_TIMEOUT_SECONDS` | `300` | Per-function decompiler timeout. Despite the name it does **not** bound `import_binary`'s auto-analysis, which is untimed |
 | `GHIDRA_MAX_HEAP` | `2g` | JVM max heap size |
+| `GHIDRA_MCP_TOKEN` | *(unset)* | Bearer token required on every HTTP request. Unset = unauthenticated. Ignored by stdio. See [Security](#security) |
 
 ## Docker Volumes
 
@@ -613,21 +689,118 @@ pip install -e ".[dev]"
 
 # Run tests (uses mocked GhidraBridge, no Ghidra needed)
 pytest tests/ -v
-
-# 192 tests covering full mode, emulation, server, code mode, script mode, CLI, and validation
 ```
+
+343 tests covering full mode, emulation, server connectivity, code mode, script mode, CLI,
+validation, bridge concurrency, HTTP authentication, and the MCP protocol layer itself.
+
+A note on the async test setup: async tests use **anyio's** pytest plugin
+(`pytestmark = pytest.mark.anyio` plus the `anyio_backend` fixture in `tests/conftest.py`),
+not `pytest-asyncio`. pytest-asyncio runs async fixture setup and teardown in different
+tasks, which breaks the cancel scopes inside the SDK's in-memory `Client` and fails with
+`RuntimeError: Attempted to exit cancel scope in a different task`. Don't reintroduce it.
+
+`tests/test_mcp_layer.py` drives a real in-memory MCP client and is the only place tool
+schemas, annotations, prompts, and resources are actually exercised — the other modules
+bypass MCP and call `MockGhidraBridge` directly, except `tests/test_auth.py`, which serves
+streamable-http on a real loopback socket to test the HTTP auth layer end to end.
+
+## Security
+
+This server is **unauthenticated by default**, and always unauthenticated over stdio — a pipe
+from the local parent process has no network attacker to authenticate. For the HTTP transports
+you can require a bearer token; see [Bearer-token authentication](#bearer-token-authentication)
+below. It is designed for local, single-user use.
+
+Two tools make an exposed instance equivalent to remote code execution on the host:
+
+- `execute_script` (script mode) runs arbitrary Python inside the Ghidra JVM process.
+- `execute` (code mode) dispatches to any of the 32 catalog tools by name — including
+  `import_binary`, which reads any host-readable path. It is gated on the tool catalog, so it
+  cannot reach arbitrary bridge methods; that gate is load-bearing, not decorative.
+
+`import_binary` additionally reads any path the server process can access.
+
+Because of this, HTTP transports refuse to bind a non-loopback host unless you pass
+`--allow-remote`:
+
+```bash
+# Refused
+ghidra-mcp --transport streamable-http --host 0.0.0.0
+# error: refusing to bind non-loopback host '0.0.0.0' without --allow-remote.
+
+# Permitted, with a warning printed to stderr
+ghidra-mcp --transport streamable-http --host 0.0.0.0 --allow-remote
+```
+
+Only use `--allow-remote` on a trusted network. Analysing untrusted binaries is safer in the
+Docker image, which runs as a non-root `ghidra` user.
+
+### Bearer-token authentication
+
+Set `GHIDRA_MCP_TOKEN` to require a bearer token on every HTTP request:
+
+```bash
+export GHIDRA_MCP_TOKEN="$(openssl rand -hex 32)"
+ghidra-mcp --transport streamable-http --host 0.0.0.0 --allow-remote
+```
+
+Clients then send `Authorization: Bearer <token>`; anything else gets `401`.
+
+- **The token is read from the environment, never a CLI flag** — command-line arguments are
+  visible to every user on the host via `ps`.
+- **Use an ASCII token.** HTTP header values are not UTF-8, so a non-ASCII token can never be
+  delivered: the client's bytes are decoded latin-1 and never match, leaving a server nobody
+  can authenticate against. `openssl rand -hex 32` is safe.
+- Unset means unauthenticated, exactly as before. Set-but-empty is a configuration error and
+  the server refuses to start rather than silently accepting everyone.
+- Ignored by stdio, which is a pipe from the local parent process with no network attacker.
+- `--allow-remote` is still required for a non-loopback bind. A token makes remote use
+  defensible; it does not make the opt-in unnecessary.
+### DNS-rebinding protection
+
+The SDK enables Host and Origin validation automatically, but **only** for the exact hosts
+`127.0.0.1`, `localhost` and `::1`. Any other bind — including `0.0.0.0`, and also
+`127.0.0.2`, which this server otherwise treats as loopback — silently runs without it.
+
+Pass `--allowed-host` to restore it:
+
+```bash
+ghidra-mcp --transport streamable-http --host 0.0.0.0 --allow-remote \
+  --allowed-host ghidra.internal:8080
+```
+
+A `Host` that isn't listed gets `421`; a cross-origin request gets `403`. Matching is exact
+including the port, and a trailing `:*` wildcards the port (`ghidra.internal:*`) — note that
+does *not* match a bare `ghidra.internal` with no port, which needs its own entry.
+`--allowed-origin` is only needed for browser clients: with `--allowed-host` alone, requests
+carrying no `Origin` still pass while every cross-origin one is rejected.
+
+Both flags are opt-in; without them nothing changes, and the server warns on stderr when a
+bind has no protection. Losing this is a defence-in-depth regression rather than an open door
+— there are no CORS routes, and a cross-origin JSON POST needs a preflight that gets no
+response — but it is another reason to set a token when binding beyond loopback.
+
+This is a single pre-shared secret, not OAuth: it authenticates *that* a caller is trusted,
+not *who* they are, and there is no revocation short of changing the token and restarting.
+For anything beyond a trusted network, still put an authenticating reverse proxy in front.
+
+A container serving HTTP must bind `0.0.0.0` to be reachable through a published port, so it
+always passes `--allow-remote`; there the reachability limit comes from publishing the port to
+host loopback only. See [HTTP transport (opt-in)](#http-transport-opt-in).
 
 ## Architecture
 
 ```
 MCP Client (Claude Desktop / Claude Code / OpenCode / Continue.dev / ...)
-  ↕ stdio or SSE (HTTP)
-FastMCP Server (server.py)
-  ├── Full Mode: 32 @mcp.tool() + 5 @mcp.resource()
+  ↕ stdio or Streamable HTTP
+MCPServer (server.py)
+  ├── Full Mode: 32 @mcp.tool() + 5 @mcp.resource() + 3 @mcp.prompt()
   ├── Code Mode: search + execute → _dispatch()
   └── Script Mode: search_api + get_class_info + execute_script
+                   + import_binary + list_binaries + delete_binary
         ↕
-GhidraBridge (ghidra_bridge.py)
+GhidraBridge (ghidra_bridge.py)  — all public methods serialized by a threading.RLock
   ├── Programs cache     (dict[str, Program])
   ├── Decompilers cache  (dict[str, DecompInterface])
   └── Emulators cache    (dict[str, EmulatorHelper])
@@ -637,7 +810,7 @@ PyGhidra / JPype / JVM
 Ghidra Java API
 ```
 
-- **FastMCP** handles MCP protocol over stdio or SSE
+- **MCPServer** (MCP Python SDK v2) handles MCP protocol revision `2026-07-28` over stdio or Streamable HTTP
 - **GhidraBridge** manages the JVM lifecycle, Ghidra project, cached program handles, decompiler instances, and emulator sessions
 - **PyGhidra** provides in-process access to Ghidra's Java API via JPype (no separate Ghidra process needed)
 - **Code Mode dispatcher** (`_dispatch`) translates `execute(method, params)` calls into the appropriate bridge method invocations, handling parameter renaming and response wrapping

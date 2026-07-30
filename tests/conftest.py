@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -378,6 +378,10 @@ class MockGhidraBridge:
             "function": name_or_addr,
             "entry_address": "0x00101000",
             "args_provided": args or [],
+            # The real bridge places only min(len(params), len(args)) and reports
+            # the shortfall; the mock models no parameter list, so it places all.
+            "args_placed": len(args or []),
+            "arg_warning": None,
             "return_value": 0 if not args else sum(args),
             "steps_executed": actual_steps,
             "max_steps": max_steps,
@@ -579,6 +583,12 @@ class MockGhidraBridge:
         self._emulator_sessions.clear()
         self._server_files.clear()
         self._server_connected = False
+
+
+@pytest.fixture
+def anyio_backend():
+    """Run anyio-marked async tests on asyncio only (no trio dependency)."""
+    return "asyncio"
 
 
 @pytest.fixture

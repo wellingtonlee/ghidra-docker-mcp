@@ -18,8 +18,10 @@ docker compose run --rm -i ghidra-mcp
 
 ## Architecture
 
-- `src/ghidra_mcp/server.py` — FastMCP server, all 32 tools + 5 resources registered here
-- `src/ghidra_mcp/tool_registry.py` — Tool metadata registry for code mode (search/execute)
+- `src/ghidra_mcp/server.py` — MCPServer (MCP SDK v2), all 32 tools + 5 resources + 3 prompts registered here
+- `src/ghidra_mcp/tool_registry.py` — code-mode catalog, **generated** from the full-mode tools
+  via `build_registry()`, not hand-maintained. Don't reintroduce a static dict; two anti-drift
+  test classes assert the catalog matches what a real client is advertised
 - `src/ghidra_mcp/api_registry.py` — Static Ghidra API class registry + runtime Java reflection for script mode
 - `src/ghidra_mcp/ghidra_bridge.py` — Core logic: PyGhidra JVM lifecycle, Ghidra project/program management, all analysis methods
 - `src/ghidra_mcp/__main__.py` — CLI entry point with `--transport`, `--host`, `--port` flags
@@ -29,12 +31,55 @@ docker compose run --rm -i ghidra-mcp
 
 ## Key Patterns
 
+- **GhidraBridge is serialized by a `threading.RLock`.** The `@_synchronize_public_methods`
+  class decorator wraps every public method, so new public methods are guarded automatically
+  — don't hand-roll locking. It must stay an `RLock` (public methods call other public
+  methods). A `threading` lock, not `anyio.Lock`: the SDK runs sync handlers on OS worker
+  threads. Consequence: a long `import_binary` blocks every other tool call, which is
+  accepted because Ghidra cannot analyse concurrently
+- Creating a bridge via `object.__new__(GhidraBridge)` in tests skips `__init__`, so you must
+  set `_lock` yourself or every public call raises `AttributeError` (see `tests/test_concurrency.py`)
 - GhidraBridge lazy-starts JVM on first use (`_ensure_started`)
-- Decompilers are cached per program in `_decompilers` dict
+- Decompilers are cached per program in `_decompilers` dict; emulator sessions in `_emulators`,
+  keyed `"binary:func"` — an explicit handle derived from ordinary tool arguments, which is
+  what protocol revision 2026-07-28 prescribes now that MCP sessions are gone
 - Functions resolved by name first, then hex address fallback
 - Ghidra Java imports are deferred (inside methods) since JVM must be running first
-- `create_server()` accepts `host`/`port` kwargs, passed through to `FastMCP()`
-- CLI supports `--transport sse` for HTTP transport (requires `pip install -e ".[sse]"`)
+- `create_server()` takes only `project_dir`/`project_name`/`mode`; transport options
+  (`host`/`port`/`json_response`) go to `server.run()` — SDK v2 moved them off the constructor
+- CLI supports `--transport streamable-http`; `sse` still works but is deprecated by the spec.
+  No extra install needed — `mcp>=2.0` bundles uvicorn/starlette
+- Tool params need `Annotated[..., Field(description=...)]` to get schema descriptions;
+  Google-style `Args:` docstrings are NOT parsed into the JSON schema
+- Tool annotations use the shared `_READ_ONLY`/`_MUTATING`/`_DESTRUCTIVE`/`_REMOTE*`/
+  `_ARBITRARY_CODE` constants in `server.py`
+- `import_binary` is `async def` with `ctx: Context` so it can report progress during
+  Ghidra auto-analysis; the blocking bridge call is offloaded via `anyio.to_thread.run_sync`
+- Async tests use **anyio's** pytest plugin (`pytestmark = pytest.mark.anyio` +
+  the `anyio_backend` fixture), not pytest-asyncio — pytest-asyncio runs async fixture
+  setup/teardown in different tasks, which breaks the SDK's in-memory `Client`
+- MCP-layer tests (`tests/test_mcp_layer.py`) drive a real in-memory `Client`; the other
+  test modules deliberately bypass MCP and call `MockGhidraBridge` directly. Pass
+  `cache=None` to `Client` — v2 caches list results by default, which hides changes
+- Client-supplied filenames are basename-only via `_write_upload` — joining an
+  attacker-controlled name onto a temp dir was an arbitrary file write (`pathlib` join with an
+  absolute path discards the prefix). Don't reintroduce a direct `tmp_dir / filename`
+- Logs go to **stderr** only (`--log-level`, default WARNING). stdout carries the stdio
+  JSON-RPC stream. Do NOT migrate to `ctx.info()`: the spec deprecated MCP logging
+- Prompts must only reference tools that exist; `test_prompts_only_reference_registered_tools`
+  enforces it (`get_binary_info` is a *resource*, not a tool)
+- Code mode's `_dispatch` is `async` and routes through `catalog._tool_manager.call_tool(...)`,
+  NOT `getattr(bridge, method)`. That gives ctx injection, async/sync handling and schema
+  validation for free, and means a non-tool name cannot reach a bridge attribute at all. The
+  catalog is a throwaway `MCPServer` per bridge (`_catalog_for`, cached in a
+  `WeakKeyDictionary`) deliberately built with **no lifespan**, so it can never close the
+  bridge the real server owns
+- Tools taking `ctx` use `ctx: Context | None = None`: a manufactured `Context` raises
+  "not available outside of a request", so dispatch paths without a live request pass None and
+  skip progress reporting. The SDK still keeps `ctx` out of the JSON schema — a test asserts it
+- Docker: default compose service is stdio with no ports; HTTP is the opt-in `http` profile
+  (`docker compose --profile http up ghidra-mcp-http`), published to `127.0.0.1` only. A
+  container must bind `0.0.0.0` internally, so it necessarily passes `--allow-remote`
 
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6cd5cc61 -->

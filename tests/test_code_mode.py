@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+import inspect
+from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from ghidra_mcp.tool_registry import TOOL_REGISTRY
+from ghidra_mcp.tool_registry import TOOL_REGISTRY, build_registry
 
 
 class TestToolRegistry:
@@ -34,6 +37,141 @@ class TestToolRegistry:
         for name in TOOL_REGISTRY:
             assert isinstance(name, str)
             assert len(name) > 0
+
+
+class TestRegistryCannotDrift:
+    """The catalog and the registered tools must describe the same 32 tools.
+
+    These are the tests the hand-maintained registry lacked: it could disagree
+    with the `@mcp.tool()` closures in any of these ways and nothing failed.
+    """
+
+    pytestmark = pytest.mark.anyio
+
+    def _registered(self, server):
+        return {t.name: t for t in server._tool_manager.list_tools()}
+
+    def test_registry_names_match_registered_tools(self, mcp_server):
+        server, _ = mcp_server
+        assert set(TOOL_REGISTRY) == set(self._registered(server))
+
+    def test_registry_descriptions_match_tool_docstrings(self, mcp_server):
+        server, _ = mcp_server
+        for name, tool in self._registered(server).items():
+            assert TOOL_REGISTRY[name]["description"] == inspect.cleandoc(tool.description or "")
+
+    def test_registry_parameters_match_tool_schemas(self, mcp_server):
+        """Names, order, requiredness and defaults all come from the schema."""
+        server, _ = mcp_server
+        for name, tool in self._registered(server).items():
+            schema = tool.parameters or {}
+            props = schema.get("properties") or {}
+            required = set(schema.get("required", ()))
+            params = TOOL_REGISTRY[name]["parameters"]
+            assert [p["name"] for p in params] == list(props), name
+            for param in params:
+                assert param["required"] == (param["name"] in required), f"{name}.{param['name']}"
+                if not param["required"]:
+                    assert param["default"] == props[param["name"]].get("default")
+
+    def test_ctx_is_never_advertised_as_a_parameter(self, mcp_server):
+        """`ctx` is injected, so it must not leak into the catalog either."""
+        server, _ = mcp_server
+        for name, info in TOOL_REGISTRY.items():
+            assert "ctx" not in {p["name"] for p in info["parameters"]}, name
+
+    async def test_every_registry_entry_is_dispatchable(self, mcp_server_code_mode):
+        """A catalog name with no tool behind it is exactly the old failure mode."""
+        server, bridge = mcp_server_code_mode
+        from ghidra_mcp.server import _catalog_for
+
+        catalog = _catalog_for(bridge)
+        for name in TOOL_REGISTRY:
+            assert catalog._tool_manager.get_tool(name) is not None, name
+
+    def test_code_mode_catalog_matches_module_registry(self, mcp_server_code_mode):
+        """The registry code mode actually serves is the same one tests assert on."""
+        server, bridge = mcp_server_code_mode
+        from ghidra_mcp.server import _catalog_for
+
+        live = build_registry(_catalog_for(bridge)._tool_manager.list_tools())
+        assert live == TOOL_REGISTRY
+
+    def test_parameters_carry_schema_descriptions(self, mcp_server):
+        """Per-parameter descriptions are the point of deriving from the schema."""
+        server, _ = mcp_server
+        described = [
+            p["description"]
+            for info in TOOL_REGISTRY.values()
+            for p in info["parameters"]
+            if "description" in p
+        ]
+        # Every parameter of every tool carries one; assert broadly rather than
+        # pinning the exact count, which changes whenever a tool gains a param.
+        total = sum(len(info["parameters"]) for info in TOOL_REGISTRY.values())
+        assert len(described) == total
+        assert all(d.strip() for d in described)
+
+
+class TestExecuteReachesOnlyTheCatalog:
+    """`execute` must not become a way to call arbitrary bridge attributes.
+
+    The catalog membership gate is load-bearing, not decorative. It is also no
+    longer the only defence: dispatch goes through the tool manager, which can
+    only resolve names it registered, so there is no `getattr(bridge, method)`
+    for a non-tool name to reach even if the gate were removed.
+    """
+
+    pytestmark = pytest.mark.anyio
+
+    # Script-mode-only tools, private helpers, and public bridge methods that
+    # were never exposed as full-mode tools.
+    _FORBIDDEN = [
+        "execute_script",
+        "search_api",
+        "get_class_info",
+        "close",
+        "get_program",
+        "get_binary_info",
+        "_ensure_started",
+        "__init__",
+    ]
+
+    @pytest.mark.parametrize("method", _FORBIDDEN)
+    async def test_non_catalog_method_is_refused(self, mcp_server_code_mode, method):
+        server, bridge = mcp_server_code_mode
+        from ghidra_mcp.server import _dispatch
+
+        with pytest.raises(ValueError, match="Unknown method"):
+            await _dispatch(bridge, method, {})
+
+    @pytest.mark.parametrize("method", _FORBIDDEN)
+    def test_non_catalog_method_is_absent_from_catalog(self, method):
+        assert method not in TOOL_REGISTRY
+
+    async def test_gate_precedes_dispatch_even_for_real_bridge_attributes(
+        self, mcp_server_code_mode
+    ):
+        """`close` exists on the bridge but is not a tool, so it must not run."""
+        server, bridge = mcp_server_code_mode
+        from ghidra_mcp.server import _catalog_for, _dispatch
+
+        assert hasattr(bridge, "close"), "precondition: the attribute really exists"
+        closed = []
+        bridge.close = lambda: closed.append(True)
+
+        with pytest.raises(ValueError, match="Unknown method"):
+            await _dispatch(bridge, "close", {})
+        assert closed == [], "a non-tool bridge attribute was invoked"
+        # The tool manager cannot resolve it either, gate or no gate.
+        assert _catalog_for(bridge)._tool_manager.get_tool("close") is None
+
+    def test_script_mode_tools_never_entered_the_catalog(self, mcp_server_script_mode):
+        """Deriving the catalog must not pick up script mode's arbitrary-code tools."""
+        server, _ = mcp_server_script_mode
+        script_only = {"execute_script", "search_api", "get_class_info"}
+        assert script_only <= {t.name for t in server._tool_manager.list_tools()}
+        assert script_only.isdisjoint(TOOL_REGISTRY)
 
 
 class TestSearch:
@@ -78,120 +216,137 @@ class TestSearch:
 
 
 class TestDispatch:
-    """Test the _dispatch function directly."""
+    """Test the _dispatch function directly.
 
-    def test_dispatch_list_binaries(self, mcp_server_code_mode):
+    `_dispatch` is async because it runs the registered tool functions, two of
+    which (`import_binary`, `upload_binary`) are async so they can report
+    progress during Ghidra auto-analysis.
+    """
+
+    pytestmark = pytest.mark.anyio
+
+    async def test_dispatch_list_binaries(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         bridge.import_binary("/tmp/test.elf")
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "list_binaries", {})
+        result = await _dispatch(bridge, "list_binaries", {})
         assert "test.elf" in result
 
-    def test_dispatch_list_functions(self, mcp_server_code_mode):
+    async def test_dispatch_list_functions(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         bridge.import_binary("/tmp/test.elf")
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "list_functions", {"binary_name": "test.elf", "limit": 10})
+        result = await _dispatch(bridge, "list_functions", {"binary_name": "test.elf", "limit": 10})
         assert "functions" in result
         assert result["limit"] == 10
 
-    def test_dispatch_decompile_function(self, mcp_server_code_mode):
+    async def test_dispatch_decompile_function(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         bridge.import_binary("/tmp/test.elf")
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "decompile_function", {"binary_name": "test.elf", "name_or_addr": "main"})
+        result = await _dispatch(bridge, "decompile_function", {"binary_name": "test.elf", "name_or_addr": "main"})
         assert "decompiled_c" in result
 
-    def test_dispatch_filter_param_renamed(self, mcp_server_code_mode):
+    async def test_dispatch_filter_param_renamed(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         bridge.import_binary("/tmp/test.elf")
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "list_functions", {"binary_name": "test.elf", "filter": "main"})
+        result = await _dispatch(bridge, "list_functions", {"binary_name": "test.elf", "filter": "main"})
         assert result["total"] == 1
 
-    def test_dispatch_list_imports_filter_renamed(self, mcp_server_code_mode):
+    async def test_dispatch_list_imports_filter_renamed(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         bridge.import_binary("/tmp/test.elf")
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "list_imports", {"binary_name": "test.elf", "filter": "printf"})
+        result = await _dispatch(bridge, "list_imports", {"binary_name": "test.elf", "filter": "printf"})
         assert len(result) == 1
 
-    def test_dispatch_list_exports_filter_renamed(self, mcp_server_code_mode):
+    async def test_dispatch_list_exports_filter_renamed(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         bridge.import_binary("/tmp/test.elf")
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "list_exports", {"binary_name": "test.elf", "filter": "main"})
+        result = await _dispatch(bridge, "list_exports", {"binary_name": "test.elf", "filter": "main"})
         assert len(result) == 1
 
-    def test_dispatch_delete_binary_wraps_response(self, mcp_server_code_mode):
+    async def test_dispatch_delete_binary_wraps_response(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         bridge.import_binary("/tmp/test.elf")
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "delete_binary", {"binary_name": "test.elf"})
+        result = await _dispatch(bridge, "delete_binary", {"binary_name": "test.elf"})
         assert result == {"status": "deleted", "binary_name": "test.elf"}
 
-    def test_dispatch_emulate_session_destroy_wraps_response(self, mcp_server_code_mode):
+    async def test_dispatch_emulate_session_destroy_wraps_response(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         bridge.import_binary("/tmp/test.elf")
         bridge.emulate_function("test.elf", "main")
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "emulate_session_destroy", {"binary_name": "test.elf", "name_or_addr": "main"})
+        result = await _dispatch(bridge, "emulate_session_destroy", {"binary_name": "test.elf", "name_or_addr": "main"})
         assert result["status"] == "destroyed"
         assert result["function"] == "main"
 
-    def test_dispatch_upload_binary(self, mcp_server_code_mode):
+    async def test_dispatch_upload_binary(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         data = base64.b64encode(b"\x7fELF").decode()
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "upload_binary", {"filename": "test.elf", "data_base64": data})
+        result = await _dispatch(bridge, "upload_binary", {"filename": "test.elf", "data_base64": data})
         assert result["name"] == "test.elf"
 
-    def test_dispatch_unknown_method_raises(self, mcp_server_code_mode):
+    async def test_dispatch_unknown_method_raises(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         from ghidra_mcp.server import _dispatch
         with pytest.raises(ValueError, match="Unknown method"):
-            _dispatch(bridge, "nonexistent_tool", {})
+            await _dispatch(bridge, "nonexistent_tool", {})
 
-    def test_dispatch_missing_required_param(self, mcp_server_code_mode):
+    async def test_dispatch_unknown_method_lists_available(self, mcp_server_code_mode):
+        """The error has to name the alternatives, not just reject the input."""
         server, bridge = mcp_server_code_mode
         from ghidra_mcp.server import _dispatch
-        with pytest.raises(TypeError):
-            _dispatch(bridge, "decompile_function", {})
+        with pytest.raises(ValueError, match="decompile_function"):
+            await _dispatch(bridge, "nonexistent_tool", {})
 
-    def test_dispatch_bridge_exception_propagates(self, mcp_server_code_mode):
+    async def test_dispatch_missing_required_param(self, mcp_server_code_mode):
+        server, bridge = mcp_server_code_mode
+        from ghidra_mcp.server import _dispatch
+        # ValidationError, not TypeError: dispatching through the tool boundary
+        # validates params against the tool's schema before the body runs, so a
+        # missing argument is now caught the same way full mode catches it.
+        with pytest.raises(ValidationError):
+            await _dispatch(bridge, "decompile_function", {})
+
+    async def test_dispatch_bridge_exception_propagates(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         from ghidra_mcp.server import _dispatch
         with pytest.raises(KeyError):
-            _dispatch(bridge, "list_functions", {"binary_name": "nonexistent.elf"})
+            await _dispatch(bridge, "list_functions", {"binary_name": "nonexistent.elf"})
 
-    def test_dispatch_emulate_function(self, mcp_server_code_mode):
+    async def test_dispatch_emulate_function(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         bridge.import_binary("/tmp/test.elf")
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "emulate_function", {
+        result = await _dispatch(bridge, "emulate_function", {
             "binary_name": "test.elf", "name_or_addr": "main", "args": [1, 2],
         })
         assert result["return_value"] == 3
 
-    def test_dispatch_get_entropy(self, mcp_server_code_mode):
+    async def test_dispatch_get_entropy(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         bridge.import_binary("/tmp/test.elf")
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "get_entropy", {"binary_name": "test.elf"})
+        result = await _dispatch(bridge, "get_entropy", {"binary_name": "test.elf"})
         assert "overall_entropy" in result
 
-    def test_dispatch_search_bytes(self, mcp_server_code_mode):
+    async def test_dispatch_search_bytes(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         bridge.import_binary("/tmp/test.elf")
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "search_bytes", {"binary_name": "test.elf", "hex_pattern": "4D5A"})
+        result = await _dispatch(bridge, "search_bytes", {"binary_name": "test.elf", "hex_pattern": "4D5A"})
         assert isinstance(result, list)
 
-    def test_dispatch_rename_variable(self, mcp_server_code_mode):
+    async def test_dispatch_rename_variable(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         bridge.import_binary("/tmp/test.elf")
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "rename_variable", {
+        result = await _dispatch(bridge, "rename_variable", {
             "binary_name": "test.elf",
             "function_name": "main",
             "old_name": "local_var",
@@ -201,11 +356,11 @@ class TestDispatch:
         assert result["new_name"] == "buffer_size"
         assert result["function"] == "main"
 
-    def test_dispatch_rename_label(self, mcp_server_code_mode):
+    async def test_dispatch_rename_label(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         bridge.import_binary("/tmp/test.elf")
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "rename_label", {
+        result = await _dispatch(bridge, "rename_label", {
             "binary_name": "test.elf",
             "old_name": "LAB_00101000",
             "new_name": "loop_start",
@@ -213,51 +368,63 @@ class TestDispatch:
         assert result["old_name"] == "LAB_00101000"
         assert result["new_name"] == "loop_start"
 
-    def test_dispatch_connect_server(self, mcp_server_code_mode):
+    async def test_dispatch_connect_server(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         from ghidra_mcp.server import _dispatch
-        result = _dispatch(bridge, "connect_server", {"host": "ghidra.example.com"})
+        result = await _dispatch(bridge, "connect_server", {"host": "ghidra.example.com"})
         assert result["status"] == "connected"
 
-    def test_dispatch_disconnect_server(self, mcp_server_code_mode):
+    async def test_dispatch_disconnect_server(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         from ghidra_mcp.server import _dispatch
-        _dispatch(bridge, "connect_server", {"host": "ghidra.example.com"})
-        result = _dispatch(bridge, "disconnect_server", {})
+        await _dispatch(bridge, "connect_server", {"host": "ghidra.example.com"})
+        result = await _dispatch(bridge, "disconnect_server", {})
         assert result["status"] == "disconnected"
 
-    def test_dispatch_list_repositories(self, mcp_server_code_mode):
+    async def test_dispatch_list_repositories(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         from ghidra_mcp.server import _dispatch
-        _dispatch(bridge, "connect_server", {"host": "ghidra.example.com"})
-        result = _dispatch(bridge, "list_repositories", {})
+        await _dispatch(bridge, "connect_server", {"host": "ghidra.example.com"})
+        result = await _dispatch(bridge, "list_repositories", {})
         assert isinstance(result, list)
 
-    def test_dispatch_list_server_files(self, mcp_server_code_mode):
+    async def test_dispatch_list_server_files(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         from ghidra_mcp.server import _dispatch
-        _dispatch(bridge, "connect_server", {"host": "ghidra.example.com"})
-        result = _dispatch(bridge, "list_server_files", {"repository_name": "test-repo"})
+        await _dispatch(bridge, "connect_server", {"host": "ghidra.example.com"})
+        result = await _dispatch(bridge, "list_server_files", {"repository_name": "test-repo"})
         assert result["repository"] == "test-repo"
 
-    def test_dispatch_open_from_server(self, mcp_server_code_mode):
+    async def test_dispatch_open_from_server(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         from ghidra_mcp.server import _dispatch
-        _dispatch(bridge, "connect_server", {"host": "ghidra.example.com"})
-        result = _dispatch(bridge, "open_from_server", {
+        await _dispatch(bridge, "connect_server", {"host": "ghidra.example.com"})
+        result = await _dispatch(bridge, "open_from_server", {
             "repository_name": "test-repo", "file_path": "/malware.exe",
         })
         assert result["name"] == "malware.exe"
 
-    def test_dispatch_checkin_file(self, mcp_server_code_mode):
+    async def test_dispatch_checkin_file(self, mcp_server_code_mode):
         server, bridge = mcp_server_code_mode
         from ghidra_mcp.server import _dispatch
-        _dispatch(bridge, "connect_server", {"host": "ghidra.example.com"})
-        _dispatch(bridge, "open_from_server", {
+        await _dispatch(bridge, "connect_server", {"host": "ghidra.example.com"})
+        await _dispatch(bridge, "open_from_server", {
             "repository_name": "test-repo", "file_path": "/malware.exe",
         })
-        result = _dispatch(bridge, "checkin_file", {"binary_name": "malware.exe"})
+        result = await _dispatch(bridge, "checkin_file", {"binary_name": "malware.exe"})
         assert result["status"] == "checked_in"
+
+    async def test_dispatch_upload_rejects_traversal_filename(self, mcp_server_code_mode):
+        """The arbitrary-file-write fix must still hold on the dispatch path."""
+        server, bridge = mcp_server_code_mode
+        from ghidra_mcp.server import _dispatch
+        data = base64.b64encode(b"\x7fELF").decode()
+        result = await _dispatch(
+            bridge, "upload_binary", {"filename": "../../etc/cron.d/x", "data_base64": data}
+        )
+        # Basename only — the traversal components are discarded, not honoured.
+        assert result["name"] == "x"
+        assert not Path("/etc/cron.d/x").exists()
 
 
 class TestFullModeUnchanged:
