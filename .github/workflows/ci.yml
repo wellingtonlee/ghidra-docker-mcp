@@ -40,6 +40,25 @@ jobs:
       - name: Run tests
         run: python -m pytest tests/ -v --tb=short
 
+      # Lint runs on one matrix cell, not all four: ruff's target-version
+      # (py311) and mypy's python_version (3.11) are pinned in pyproject.toml, so
+      # the verdict does not vary by runner OS or interpreter, and repeating it
+      # 4x would only add wall-clock. ruff and mypy come from the `[dev]` extra
+      # installed above, so this needs no extra install and costs a few seconds
+      # on one cell.
+      #
+      # The 3.12 cell specifically: that is the interpreter this config reached
+      # zero violations on locally, so CI reproduces a verified run rather than
+      # an untested combination. The analysis target is still 3.11 via config.
+      #
+      # Deliberately AFTER the tests: the suite is the more important signal, and
+      # a lint failure must not stop it from reporting.
+      - name: Lint (ruff + mypy)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          ruff check .
+          mypy
+
   docker-build:
     runs-on: ubuntu-latest
     permissions:
