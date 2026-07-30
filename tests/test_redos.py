@@ -27,6 +27,7 @@ import pytest
 
 import ghidra_mcp.ghidra_bridge as bridge_module
 from ghidra_mcp.ghidra_bridge import (
+    _MAX_CALL_GRAPH_DEPTH,
     _MAX_EMULATE_STEP_READS,
     _MAX_EMULATION_STEPS,
     _MAX_MEMORY_READ_BYTES,
@@ -37,6 +38,7 @@ from ghidra_mcp.ghidra_bridge import (
     _REGEX_ANALYZER_AVAILABLE,
     GhidraBridge,
     _backtracking_risk,
+    _clamped,
     _compile_search_pattern,
 )
 
@@ -703,9 +705,149 @@ class TestEmulationStepClamp:
         assert _MAX_EMULATE_STEP_READS >= 100
 
     def test_memory_read_ceiling_matches_get_memory_bytes(self) -> None:
-        """One constant for both paths, so they cannot drift apart."""
+        """One constant for both paths, so they cannot drift apart.
+
+        Asserts the constant is referenced rather than the exact call syntax: an
+        earlier version pinned `min(size, _MAX_MEMORY_READ_BYTES)` and broke the
+        moment the clamp moved behind a helper, which is a test failing for a
+        reason that has nothing to do with what it is guarding.
+        """
         import inspect
 
         source = inspect.getsource(GhidraBridge.get_memory_bytes.__wrapped__)
-        assert "min(size, _MAX_MEMORY_READ_BYTES)" in source
+        assert "_MAX_MEMORY_READ_BYTES" in source
         assert _MAX_MEMORY_READ_BYTES == 4096, "the documented get_memory_bytes limit"
+
+
+class TestClampsAreNotSilent:
+    """Every bound in this file reports when it bites; the min() clamps did not.
+
+    A clamp that quietly returns 4096 bytes when 100,000 were asked for makes the
+    caller reason about data it never received. The rule these tests pin is
+    two-sided, and the negative half matters just as much: a warning that fires on
+    every ordinary call is noise, and noise trains people to ignore the log.
+    """
+
+    def test_helper_is_silent_in_range(self, caplog) -> None:
+        assert _clamped(50, 100, "size", "somewhere") == 50
+        assert caplog.text == ""
+
+    def test_helper_is_silent_exactly_at_the_ceiling(self, caplog) -> None:
+        assert _clamped(100, 100, "size", "somewhere") == 100
+        assert caplog.text == ""
+
+    def test_helper_names_parameter_requested_and_ceiling(self, caplog) -> None:
+        assert _clamped(100_000, 4096, "size", "get_memory_bytes") == 4096
+        assert "get_memory_bytes" in caplog.text
+        assert "size" in caplog.text
+        assert "100000" in caplog.text, "the requested value must be named"
+        assert "4096" in caplog.text, "the ceiling must be named"
+
+    @staticmethod
+    def _memory_bridge() -> MagicMock:
+        bridge = MagicMock()
+        bridge._java_byte_array.return_value = [0x41]
+        return bridge
+
+    def test_get_memory_bytes_warns_when_clamped(self, caplog) -> None:
+        result = GhidraBridge.get_memory_bytes(
+            self._memory_bridge(), "x", "0x1000", size=100_000
+        )
+        assert result["size"] == _MAX_MEMORY_READ_BYTES, "the returned value is unchanged"
+        assert "get_memory_bytes clamped size from 100000" in caplog.text
+
+    def test_get_memory_bytes_is_silent_for_a_normal_read(self, caplog) -> None:
+        GhidraBridge.get_memory_bytes(self._memory_bridge(), "x", "0x1000", size=256)
+        assert caplog.text == ""
+
+    @staticmethod
+    def _call_graph_bridge() -> MagicMock:
+        bridge = MagicMock()
+        func = MagicMock()
+        func.getCalledFunctions.return_value = []
+        func.getCallingFunctions.return_value = []
+        bridge._resolve_function.return_value = func
+        return bridge
+
+    def test_get_call_graph_warns_when_clamped(self, stub_ghidra_task_module, caplog) -> None:
+        GhidraBridge.get_call_graph(self._call_graph_bridge(), "x", "main", depth=999)
+        assert "get_call_graph clamped depth from 999" in caplog.text
+        assert str(_MAX_CALL_GRAPH_DEPTH) in caplog.text
+
+    def test_get_call_graph_is_silent_at_a_normal_depth(
+        self, stub_ghidra_task_module, caplog
+    ) -> None:
+        GhidraBridge.get_call_graph(self._call_graph_bridge(), "x", "main", depth=3)
+        assert caplog.text == ""
+
+    def test_emulate_function_warns_when_clamped(self, stub_ghidra_task_module, caplog) -> None:
+        bridge = TestEmulationStepClamp._emulating_bridge()
+        GhidraBridge.emulate_function(bridge, "x", "main", max_steps=10**15)
+        assert "emulate_function clamped max_steps from 1000000000000000" in caplog.text
+        assert str(_MAX_EMULATION_STEPS) in caplog.text
+
+    def test_emulate_function_is_silent_for_a_normal_run(
+        self, stub_ghidra_task_module, caplog
+    ) -> None:
+        bridge = TestEmulationStepClamp._emulating_bridge()
+        GhidraBridge.emulate_function(bridge, "x", "main", max_steps=5000)
+        assert caplog.text == ""
+
+    def test_emulate_step_count_warns_when_clamped(
+        self, stub_ghidra_task_module, monkeypatch, caplog
+    ) -> None:
+        """The clamp I added in k53 was itself silent — the fourth of five."""
+        monkeypatch.setattr(bridge_module, "_MAX_EMULATION_STEPS", 5)
+        bridge, _ = TestEmulationStepClamp._stepping_bridge()
+        GhidraBridge.emulate_step(bridge, "x", "main", count=10**15)
+        assert "emulate_step clamped count from 1000000000000000" in caplog.text
+
+    def test_emulate_step_count_is_silent_for_a_normal_step(
+        self, stub_ghidra_task_module, caplog
+    ) -> None:
+        bridge, _ = TestEmulationStepClamp._stepping_bridge()
+        GhidraBridge.emulate_step(bridge, "x", "main", count=10)
+        assert caplog.text == ""
+
+    def test_oversized_region_reads_warn_once_not_per_region(
+        self, stub_ghidra_task_module, caplog
+    ) -> None:
+        """The fifth: a per-region clamp inside a loop, aggregated to one line."""
+        bridge, _ = TestEmulationStepClamp._stepping_bridge()
+        GhidraBridge.emulate_step(
+            bridge, "x", "main",
+            read_memory=[{"address": "0x1000", "size": 10**9}] * 5,
+        )
+        assert caplog.text.count("clamped the read size") == 1, "one line, not five"
+        assert "5 region(s)" in caplog.text
+
+    def test_normal_region_reads_are_silent(self, stub_ghidra_task_module, caplog) -> None:
+        bridge, _ = TestEmulationStepClamp._stepping_bridge()
+        GhidraBridge.emulate_step(
+            bridge, "x", "main",
+            read_memory=[{"address": "0x1000", "size": 64}] * 3,
+        )
+        assert caplog.text == ""
+
+    def test_no_clamp_in_the_bridge_is_silent_any_more(self) -> None:
+        """Catches a future clamp added without a warning.
+
+        Every `min(...)` narrowing a client-supplied value should go through
+        `_clamped` (or log for itself, as the two loop-shaped ones do). A bare
+        `min()` on a parameter is how all five of these started out.
+        """
+        import inspect
+
+        source = inspect.getsource(bridge_module)
+        bare = [
+            line.strip()
+            for line in source.splitlines()
+            if "= min(" in line and "_clamped" not in line
+        ]
+        # Asserted exactly, not as `<= 1`: a threshold would let the next silent
+        # clamp in as the second. search_bytes logs for itself because its warning
+        # needs to know whether more matches exist, which a generic helper cannot.
+        assert bare == ["max_results = min(max_results, _MAX_SEARCH_RESULTS)"], (
+            f"a clamp that may not log: {bare}. Route it through _clamped(), or "
+            f"log for itself and add it to this list."
+        )

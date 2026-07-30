@@ -185,6 +185,9 @@ _MAX_SEARCH_RESULTS = 10_000
 # Ceiling on how many registers or memory regions one emulate_step call may ask
 # for. Each is bounded on its own, but the list length multiplies them.
 _MAX_EMULATE_STEP_READS = 1000
+# Ceiling for get_call_graph's depth. Named rather than inline so the warning can
+# state the limit without repeating the number.
+_MAX_CALL_GRAPH_DEPTH = 10
 
 # The structural check below walks CPython's own parse tree rather than scanning
 # the pattern text, so it cannot be fooled by escaping or nesting. `re._parser`
@@ -474,6 +477,25 @@ def _compile_search_pattern(pattern: str, param: str) -> Any:
             f"Pattern: {pattern!r}"
         )
     return re.compile(pattern, re.IGNORECASE)
+
+
+def _clamped(value: int, ceiling: int, param: str, where: str) -> int:
+    """Clamp `value` to `ceiling`, logging only when that changes the request.
+
+    Every bound in this file is meant to be non-silent — the regex subject
+    truncation, the scan deadline and search_bytes' ceiling all say when they
+    bite. The `min()` clamps used to be the exception, returning less than was
+    asked for without a word.
+
+    Deliberately silent when the value is already in range: a warning on every
+    call is noise, and noise trains people to ignore the log.
+    """
+    if value <= ceiling:
+        return value
+    logger.warning(
+        "%s clamped %s from %d to its %d ceiling", where, param, value, ceiling
+    )
+    return ceiling
 
 
 def _synchronized(method: Callable[..., Any]) -> Callable[..., Any]:
@@ -1554,7 +1576,7 @@ class GhidraBridge:
         self, binary_name: str, address: str, size: int = 256
     ) -> dict[str, Any]:
         """Read raw bytes from an address."""
-        size = min(size, _MAX_MEMORY_READ_BYTES)
+        size = _clamped(size, _MAX_MEMORY_READ_BYTES, "size", "get_memory_bytes")
         program = self.get_program(binary_name)
         memory = program.getMemory()
 
@@ -1823,7 +1845,7 @@ class GhidraBridge:
         direction: str = "callees",
     ) -> dict[str, Any]:
         """Get function call graph with BFS depth control."""
-        depth = min(depth, 10)
+        depth = _clamped(depth, _MAX_CALL_GRAPH_DEPTH, "depth", "get_call_graph")
         program = self.get_program(binary_name)
         func = self._resolve_function(program, name_or_addr)
         if func is None:
@@ -1932,7 +1954,9 @@ class GhidraBridge:
         # step loop runs while holding the bridge lock, so an unclamped
         # max_steps lets one call stall every other request for as long as it
         # likes. The ceiling is far above any realistic emulation.
-        max_steps = min(max_steps, _MAX_EMULATION_STEPS)
+        max_steps = _clamped(
+            max_steps, _MAX_EMULATION_STEPS, "max_steps", "emulate_function"
+        )
         self._ensure_started()
         from ghidra.util.task import ConsoleTaskMonitor
 
@@ -2056,7 +2080,7 @@ class GhidraBridge:
         # call for its duration. One constant rather than two — both loops step
         # the same emulator, so a separate limit for single-stepping would be a
         # knob with no distinct meaning.
-        count = min(count, _MAX_EMULATION_STEPS)
+        count = _clamped(count, _MAX_EMULATION_STEPS, "count", "emulate_step")
         # The per-item costs are bounded (a register read is trivial, a region read
         # is capped at _MAX_MEMORY_READ_BYTES) but the list lengths multiply them,
         # so a small request could otherwise ask for ~100k regions of 4 KB each.
@@ -2109,17 +2133,28 @@ class GhidraBridge:
         if read_memory:
             program = self.get_program(binary_name)
             default_space = program.getAddressFactory().getDefaultAddressSpace()
+            oversized = 0
             for req in read_memory:
                 addr = default_space.getAddress(int(req["address"].removeprefix("0x"), 16))
                 # Clamped to the same ceiling get_memory_bytes uses: this size is
                 # client-supplied too, and it sizes a JVM read plus a Python
-                # bytes() over every element returned.
-                size = min(req.get("size", 16), _MAX_MEMORY_READ_BYTES)
+                # bytes() over every element returned. Counted and reported once
+                # after the loop rather than per region, which would spam the log
+                # for a request that oversized many of them.
+                size = req.get("size", 16)
+                if size > _MAX_MEMORY_READ_BYTES:
+                    oversized += 1
+                    size = _MAX_MEMORY_READ_BYTES
                 data = emu.readMemory(addr, size)
                 memory_reads.append({
                     "address": req["address"],
                     "hex": bytes(v & 0xFF for v in data).hex(),
                 })
+            if oversized:
+                logger.warning(
+                    "emulate_step clamped the read size of %d region(s) to its %d "
+                    "ceiling", oversized, _MAX_MEMORY_READ_BYTES,
+                )
 
         return {
             "session_key": session_key,
